@@ -3,7 +3,7 @@ import { Reflector } from '@nestjs/core';
 import { Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthActor } from './admin-scope';
-import { hasPermission, requiredPermissions } from './permissions';
+import { assertCanManagePhotoTarget, hasPermission, requiredPermissions } from './permissions';
 
 export const ROLES_KEY = 'roles';
 
@@ -21,6 +21,7 @@ export class RolesGuard implements CanActivate {
     const actionRoles = this.reflector.get<Role[]>(ROLES_KEY, context.getHandler());
     if (actionRoles?.length === 1 && actionRoles[0] === Role.ROOT) return false;
     const controller = context.getClass().name;
+    if (controller === 'SchedulingController' && user.role !== Role.ADMIN) return false;
     const action = context.getHandler().name;
     const params = req.params ?? {};
     const features = requiredPermissions(controller, action, params.kind);
@@ -43,6 +44,12 @@ export class RolesGuard implements CanActivate {
       const found = typeof id === 'string' && await this.prisma.tournament.findFirst({ where: { id, submittedById: user.id }, select: { id: true } });
       if (!found) throw new NotFoundException('赛事不存在或不属于你');
     };
+    const activity = async (id: string) => {
+      const found = await this.prisma.photoActivity.findFirst({
+        where: { id, submittedById: user.id }, select: { id: true },
+      });
+      if (!found) throw new NotFoundException('活动图片不存在或不属于你');
+    };
     const event = async (id: string) => {
       const item = await this.prisma.event.findUnique({ where: { id }, select: { tournamentId: true } });
       await tournament(item?.tournamentId);
@@ -50,6 +57,27 @@ export class RolesGuard implements CanActivate {
     const match = async (id: string) => {
       const item = await this.prisma.match.findUnique({ where: { id }, include: { event: true, teamMatch: { include: { teamCompetition: true } } } });
       await tournament(item?.event?.tournamentId ?? item?.teamMatch?.teamCompetition.tournamentId);
+    };
+    // 追分赛接口里的 :competitionId 是 TeamCompetition、:matchId 是 TeamMatch，
+    // 不能按赛事 id / 场次 id 解析，否则整组接口一律 404。
+    // 追分赛给裁判用：裁判不是赛事创建者，按“已扫码授权”放行，与场地接口一致。
+    const chaseTournament = async (tournamentId?: string | null) => {
+      if (!tournamentId) throw new NotFoundException('赛事不存在或不属于你');
+      const owned = await this.prisma.tournament.findFirst({ where: { id: tournamentId, submittedById: user.id }, select: { id: true } });
+      if (owned) return;
+      const grant = await this.prisma.refereeTournamentGrant.findUnique({
+        where: { tournamentId_userId: { tournamentId, userId: user.id } },
+        select: { tournamentId: true },
+      });
+      if (!grant) throw new NotFoundException('赛事不存在或不属于你');
+    };
+    const teamCompetitionScope = async (id: string) => {
+      const item = await this.prisma.teamCompetition.findUnique({ where: { id }, select: { tournamentId: true } });
+      await chaseTournament(item?.tournamentId);
+    };
+    const chaseMatch = async (id: string) => {
+      const item = await this.prisma.teamMatch.findUnique({ where: { id }, select: { teamCompetition: { select: { tournamentId: true } } } });
+      await chaseTournament(item?.teamCompetition.tournamentId);
     };
     const venue = async (id: string) => {
       const item = await this.prisma.venue.findUnique({ where: { id }, select: { tournamentId: true } });
@@ -66,22 +94,31 @@ export class RolesGuard implements CanActivate {
     const photo = async (id: string) => {
       const item = await this.prisma.photo.findUnique({ where: { id }, select: { tournamentId: true, activityId: true } });
       if (item?.activityId) {
-        const activity = await this.prisma.photoActivity.findFirst({
-          where: { id: item.activityId, submittedById: user.id }, select: { id: true },
-        });
-        if (!activity) throw new NotFoundException('活动图片不存在或不属于你');
-        return;
+        await activity(item.activityId);
+        assertCanManagePhotoTarget(user, 'ACTIVITY', item.activityId);
+      } else if (item?.tournamentId) {
+        await tournament(item.tournamentId);
+        assertCanManagePhotoTarget(user, 'TOURNAMENT', item.tournamentId);
+      } else {
+        throw new NotFoundException('图片不存在或不属于你');
       }
-      await tournament(item?.tournamentId);
     };
     const player = async (id: string) => {
       const item = await this.prisma.player.findFirst({ where: { id, ownerId: user.id }, select: { id: true } });
       if (!item) throw new NotFoundException('选手不存在或不属于你');
     };
+    // 载荷里的选手引用（出场名单、抽签、编排）只校验存在性：
+    // 这些流程由 service 校验“选手属于该队/该赛事”。若仍按 ownerId 校验，
+    // 由后台导入或 SQL 初始化出来的选手（ownerId 为空）会让整份名单提交 404。
+    const playerExists = async (id: string) => {
+      const item = await this.prisma.player.findUnique({ where: { id }, select: { id: true } });
+      if (!item) throw new NotFoundException('选手不存在');
+    };
     if (params.tournamentId) await tournament(params.tournamentId);
-    if (params.competitionId) await tournament(params.competitionId);
+    const chaseController = controller.startsWith('TeamChase');
+    if (params.competitionId) await (chaseController ? teamCompetitionScope(params.competitionId) : tournament(params.competitionId));
     if (params.eventId) await (controller === 'AdminEmailController' ? tournament : event)(params.eventId);
-    if (params.matchId) await match(params.matchId);
+    if (params.matchId) await (chaseController ? chaseMatch(params.matchId) : match(params.matchId));
     if (params.teamId) await team(params.teamId);
     if (params.teamMatchId) {
       const item = await this.prisma.teamMatch.findUnique({ where: { id: params.teamMatchId }, include: { teamCompetition: true } });
@@ -96,6 +133,9 @@ export class RolesGuard implements CanActivate {
     }
     if (params.id) {
       if (['TournamentsController', 'AdminCompetitionsController', 'ExportsController'].includes(controller)) await tournament(params.id);
+      if (controller === 'AdminCompetitionsController' && action === 'createPhotoAccess') {
+        assertCanManagePhotoTarget(user, 'TOURNAMENT', params.id);
+      }
       if (controller === 'PlayersController') await player(params.id);
       if (controller === 'EventsController') await event(params.id);
       if (controller === 'ScoringController') await match(params.id);
@@ -106,7 +146,18 @@ export class RolesGuard implements CanActivate {
         const item = await this.prisma.teamCompetition.findUnique({ where: { id: params.id }, select: { tournamentId: true } });
         await tournament(item?.tournamentId);
       }
-      if (controller === 'AdminPhotosController') await (String(req.route.path).includes('tournaments/') ? tournament : photo)(params.id);
+      if (controller === 'AdminPhotosController') {
+        if (String(req.route.path).includes('tournaments/')) {
+          await tournament(params.id);
+          assertCanManagePhotoTarget(user, 'TOURNAMENT', params.id);
+        } else {
+          await photo(params.id);
+        }
+      }
+      if (controller === 'PhotoActivitiesController' && action !== 'update') {
+        await activity(params.id);
+        assertCanManagePhotoTarget(user, 'ACTIVITY', params.id);
+      }
       if (controller === 'DrawsController') {
         if (String(req.route.path).includes('redraw-requests')) {
           const item = await this.prisma.drawRedrawRequest.findUnique({ where: { id: params.id }, select: { eventItemId: true } });
@@ -127,7 +178,11 @@ export class RolesGuard implements CanActivate {
           if (key === 'matchId') await match(id);
           if (key === 'teamId') await team(id);
           if (key === 'registrationId') await registration(id);
-          if (['playerId', 'player1Id', 'player2Id'].includes(key)) await player(id);
+          if (['playerId', 'player1Id', 'player2Id'].includes(key)) {
+            // 只有“我的选手”自助接口要求选手挂在当前账号名下，其余按赛事/队伍归属校验。
+            if (controller === 'PlayersController') await player(id);
+            else await playerExists(id);
+          }
           if (key === 'refereeId') {
             const referee = await this.prisma.user.findFirst({ where: { id, managerId: user.id }, select: { id: true } });
             if (!referee) throw new NotFoundException('裁判不属于你管理的账号');

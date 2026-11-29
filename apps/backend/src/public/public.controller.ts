@@ -93,6 +93,12 @@ export class PublicController {
     return this.publicService.getHistory();
   }
 
+  @Get('school-points')
+  @Header('Cache-Control', 'no-store')
+  getSchoolPoints(@Query('tournamentId') tournamentId?: string) {
+    return this.publicService.getSchoolPoints(tournamentId);
+  }
+
   @Get('ranking')
   @Header('Cache-Control', 'no-store')
   getRanking(@Query('tournamentId') tournamentId?: string) {

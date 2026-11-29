@@ -1,7 +1,8 @@
-import { Controller, Get, HttpException, HttpStatus, Param, Query, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Header, HttpException, HttpStatus, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { PaymentLookupQueryDto } from './dto/payment.dto';
 import { PaymentsService } from './payments.service';
+import { OpcpayService } from './opcpay.service';
 
 type LookupRequest = { ip?: string; headers: Record<string, string | string[] | undefined>; user?: { id?: string } };
 
@@ -13,7 +14,7 @@ const LOOKUP_LIMIT = 30;
 export class PaymentsController {
   private lookups = new Map<string, { count: number; resetAt: number }>();
 
-  constructor(private paymentsService: PaymentsService) {}
+  constructor(private paymentsService: PaymentsService, private onlinePayments: OpcpayService) {}
 
   /** 公开缴费查询：姓名 + 联系方式。按 IP 限流，防止批量试探。 */
   @Get('lookup')
@@ -31,6 +32,68 @@ export class PaymentsController {
   @Get('guest/:competitionId/:token')
   guestPayment(@Param('competitionId') competitionId: string, @Param('token') token: string) {
     return this.paymentsService.guestPayment(competitionId, token);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  @Get('online/options/:competitionId')
+  onlineOptions(@Param('competitionId') competitionId: string, @Req() req: { user: { id: string } }) {
+    return this.onlinePayments.options(req.user.id, competitionId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  @Get('online/:registrationId')
+  onlinePayment(@Param('registrationId') id: string, @Req() req: { user: { id: string } }) {
+    return this.onlinePayments.view(req.user.id, id);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('online/:registrationId/purchase')
+  onlinePurchase(@Param('registrationId') id: string, @Req() req: { user: { id: string } }) {
+    return this.onlinePayments.start(req.user.id, id, 'purchase');
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('online/:registrationId/consume')
+  onlineConsume(@Param('registrationId') id: string, @Req() req: { user: { id: string } }) {
+    return this.onlinePayments.start(req.user.id, id, 'consume');
+  }
+
+  // 游客没有登录态，凭报名编号（guestToken）读取/创建本人报名的缴费；服务端用报名记录
+  // 派生稳定的商户 user_id，客户端不能指定用户、价格或扣减量。
+  @Get('guest/:competitionId/:token/online/options')
+  @Header('Cache-Control', 'private, no-store')
+  guestOnlineOptions(@Param('competitionId') competitionId: string, @Param('token') token: string) {
+    return this.onlinePayments.guestOptions(competitionId, token);
+  }
+
+  @Get('guest/:competitionId/:token/online/:registrationId')
+  @Header('Cache-Control', 'private, no-store')
+  guestOnlinePayment(
+    @Param('competitionId') competitionId: string,
+    @Param('token') token: string,
+    @Param('registrationId') id: string,
+  ) {
+    return this.onlinePayments.guestView(competitionId, token, id);
+  }
+
+  @Post('guest/:competitionId/:token/online/:registrationId/purchase')
+  guestOnlinePurchase(
+    @Param('competitionId') competitionId: string,
+    @Param('token') token: string,
+    @Param('registrationId') id: string,
+  ) {
+    return this.onlinePayments.guestStart(competitionId, token, id, 'purchase');
+  }
+
+  @Post('guest/:competitionId/:token/online/:registrationId/consume')
+  guestOnlineConsume(
+    @Param('competitionId') competitionId: string,
+    @Param('token') token: string,
+    @Param('registrationId') id: string,
+  ) {
+    return this.onlinePayments.guestStart(competitionId, token, id, 'consume');
   }
 
   private clientIp(req: LookupRequest) {

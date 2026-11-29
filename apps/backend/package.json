@@ -47,6 +47,7 @@
     "jsqr": "1.4.0",
     "mariadb": "^3.5.2",
     "nodemailer": "^8.0.10",
+    "opcpay": "0.3.5",
     "p-limit": "^3.0.2",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",

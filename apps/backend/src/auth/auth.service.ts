@@ -12,7 +12,8 @@ import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthActor, MANAGED_ROLES, STAFF_ROLES } from './admin-scope';
-import { effectivePermissions, hasPermission } from './permissions';
+import { effectivePermissions, hasPermission, PHOTO_MANAGEMENT_APPROVAL } from './permissions';
+import type { PermissionUser } from './permissions';
 import { LoginDto } from './dto/login.dto';
 import {
   CheckEmailDto,
@@ -191,6 +192,7 @@ export class AuthService {
 
     const updatedUser = await this.prisma.user.update({
       where: { id: user.id },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
       data: {
         failedAttempts: 0,
         lockedUntil: null,
@@ -226,7 +228,10 @@ export class AuthService {
       throw new UnauthorizedException('登录已过期，请重新登录');
     }
 
-    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
+    });
     if (!user || user.status !== UserStatus.ACTIVE) {
       throw new UnauthorizedException('登录已过期，请重新登录');
     }
@@ -327,7 +332,10 @@ export class AuthService {
   }
 
   async getMe(userId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
+    });
     if (!user) {
       throw new UnauthorizedException('用户不存在');
     }
@@ -420,6 +428,7 @@ export class AuthService {
 
     const updated = await this.prisma.user.update({
       where: { id: userId },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
       data: {
         status: dto.status,
         ...(dto.status === UserStatus.ACTIVE
@@ -440,7 +449,10 @@ export class AuthService {
     if (requesterId && requesterId === userId) {
       throw new BadRequestException('不能修改自己的角色');
     }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
+    });
     if (!user) {
       throw new NotFoundException('用户不存在');
     }
@@ -457,6 +469,7 @@ export class AuthService {
       await tx.inviteCode.updateMany({ where: { createdById: userId }, data: { isEnabled: false } });
       return tx.user.update({
         where: { id: userId },
+        include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
         data: { role, permissions: Prisma.DbNull, ...(charge ? { staffQuotaCharged: true } : {}) },
       });
     });
@@ -497,6 +510,7 @@ export class AuthService {
     try {
       const updated = await this.prisma.user.update({
         where: { id: userId },
+        include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
         data: {
           username: name,
           nameChangeCount: quota.used + 1,
@@ -529,6 +543,7 @@ export class AuthService {
     try {
       const updated = await this.prisma.user.update({
         where: { id: userId },
+        include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
         data: { username: name },
       });
       return this.serializeUser(updated);
@@ -541,6 +556,7 @@ export class AuthService {
     const users = await this.prisma.user.findMany({
       where: actor.role !== Role.ROOT ? { managerId: actor.id, role: { in: MANAGED_ROLES } } : {},
       include: {
+        photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL,
         inviteCode: {
           select: { code: true },
         },
@@ -778,6 +794,53 @@ export class AuthService {
     }
   }
 
+  /** 仪表盘用户统计（按管理员自身管辖范围）。 */
+  async userStats(actor: AuthActor) {
+    const where = actor.role !== Role.ROOT
+      ? { managerId: actor.id, role: { in: MANAGED_ROLES } }
+      : {};
+    const users = await this.prisma.user.findMany({ where, select: { createdAt: true, role: true, status: true } });
+    const now = new Date();
+    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dayBefore = new Date(today0);
+    dayBefore.setDate(dayBefore.getDate() - 1);
+    const week0 = new Date(today0);
+    week0.setDate(week0.getDate() - 6);
+    const month0 = new Date(today0);
+    month0.setDate(month0.getDate() - 29);
+    const countSince = (from: Date) => users.filter((user) => user.createdAt >= from).length;
+    const series = Array.from({ length: 14 }, (_, index) => {
+      const day = new Date(today0);
+      day.setDate(day.getDate() - (13 - index));
+      const next = new Date(day);
+      next.setDate(next.getDate() + 1);
+      const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+      return { date, count: users.filter((user) => user.createdAt >= day && user.createdAt < next).length };
+    });
+    const roleKeys = Array.from(new Set(users.map((user) => user.role)));
+    return {
+      total: users.length,
+      today: countSince(today0),
+      yesterday: users.filter((user) => user.createdAt >= dayBefore && user.createdAt < today0).length,
+      week: countSince(week0),
+      month: countSince(month0),
+      series,
+      roles: roleKeys.map((role) => ({ role, count: users.filter((user) => user.role === role).length })),
+      active: users.filter((user) => user.status === 'ACTIVE').length,
+      disabled: users.filter((user) => user.status !== 'ACTIVE').length,
+    };
+  }
+
+  /** 管理员/超管给管辖范围内的账号设置自定义密码。 */
+  async setUserPasswords(actor: AuthActor, userIds: string[], newPassword: string) {
+    if (!Array.isArray(userIds) || !userIds.length) throw new BadRequestException('请选择账号');
+    if (typeof newPassword !== 'string' || newPassword.trim().length < 8) throw new BadRequestException('新密码至少 8 位');
+    for (const id of userIds) await this.requireManageableUser(id, actor);
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const result = await this.prisma.user.updateMany({ where: { id: { in: userIds } }, data: { passwordHash } });
+    return { updated: result.count };
+  }
+
   private async requireManageableUser(id: string, actor: AuthActor) {
     const target = await this.prisma.user.findUnique({ where: { id } });
     if (!target) throw new NotFoundException('用户不存在');
@@ -854,7 +917,10 @@ export class AuthService {
   }
 
   async getUserPermissions(userId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { photoManagementRequests: PHOTO_MANAGEMENT_APPROVAL },
+    });
     if (!user) throw new NotFoundException('用户不存在');
     return { permissions: effectivePermissions(user), customized: Array.isArray(user.permissions), role: user.role };
   }
@@ -864,6 +930,7 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException('用户不存在');
     if (user.role === Role.ROOT) throw new BadRequestException('超级管理员固定拥有全部权限；如需限制，请先调整角色');
+    if (permissions?.includes('PHOTOS')) throw new BadRequestException('图片管理权限请在「图片管理申请」中审核');
     if (user.role !== Role.ADMIN && permissions?.includes('INVITES')) {
       throw new BadRequestException('邀请码权限仅可分配给管理员和超级管理员');
     }
@@ -945,16 +1012,14 @@ export class AuthService {
     };
   }
 
-  private serializeUser(user: {
+  private serializeUser(user: PermissionUser & {
     id: string;
     username: string;
     email: string;
-    role: Role;
     status?: UserStatus;
     mustChangePassword?: boolean;
     nameChangeCount?: number | null;
     nameChangeWindowStart?: Date | null;
-    permissions?: Prisma.JsonValue;
     createdAt?: Date;
   }) {
     const quota = this.getRenameQuota(user);

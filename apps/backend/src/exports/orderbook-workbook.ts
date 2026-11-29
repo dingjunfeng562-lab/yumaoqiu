@@ -10,6 +10,7 @@ import {
   type SkeletonMatch,
 } from '../common/knockout-skeleton';
 import { isByeMatch, knockoutPlacements } from '../common/knockout-placement';
+import { includesSecondStageMatch, secondStageRankingLimit } from '../common/second-stage-bracket';
 import { teamStandings } from '../common/final-rankings';
 import { withOfficialTeamResult } from '../common/team-official-result';
 import { teamResultsReady } from '../common/tournament-results-ready';
@@ -1323,8 +1324,8 @@ export function eventImageParts(
     secondReason = '第二阶段排位赛还没有对阵（淘汰赛结束后在抽签编排页确定）';
   } else if (GROUP_STAGE_IMAGE_FORMATS.includes(event.format ?? '')) {
     first = groupsPart('第一阶段（小组赛）');
-    const top6 = deduped.secondStage?.rankingMode === 'TOP_6';
-    second = placementPart(`第二阶段（前${top6 ? 6 : 8}名晋级赛）`)
+    const rankLimit = secondStageRankingLimit(deduped.secondStage);
+    second = placementPart(`第二阶段（前${rankLimit}名晋级赛）`)
       ?? playoffPart('第二阶段（交叉排位赛）')
       ?? (event.format === 'GROUP_PLUS_PLAYOFF' ? null : treePart('第二阶段（淘汰赛）'));
     firstReason = '该项目还没有小组赛场次（抽签后再下载）';
@@ -1862,19 +1863,6 @@ function buildRankingSummarySheet(wb: ExcelJS.Workbook, tournament: ExportTourna
       }
       continue;
     }
-    if (event.registrations.some((registration) => registration.finalRank != null)) {
-      for (const registration of [...event.registrations].sort((a, b) => (a.finalRank ?? Infinity) - (b.finalRank ?? Infinity) || a.id.localeCompare(b.id))) {
-        ws.getCell(row, 1).value = eventLabel(event);
-        ws.getCell(row, 2).value = registration.finalRank == null ? '未设置' : `第${registration.finalRank}名`;
-        ws.getCell(row, 3).value = registrationName(registration);
-        ws.getCell(row, 4).value = '手动设置';
-        ws.getCell(row, 5).value = registration.finalRank == null ? '待定' : '已确定';
-        if (showOrigin) ws.getCell(row, 6).value = registration.mixOrigin ?? '';
-        styleBodyRange(ws, row, row, 1, lastCol);
-        row++;
-      }
-      continue;
-    }
     const regMap = registrationMap(tournament);
     const origins = new Map(event.registrations.map((registration) => [registration.id, registration.mixOrigin ?? '']));
     const writeRow = (rank: string, name: string, source: string, status: string, entrantId?: string | null) => {
@@ -1888,13 +1876,37 @@ function buildRankingSummarySheet(wb: ExcelJS.Workbook, tournament: ExportTourna
       row += 1;
     };
 
+    const customLimit = event.secondStage?.rankingLimit;
+    if (event.registrations.some((registration) => registration.finalRank != null)) {
+      const registrations = event.registrations.filter(
+        ({ finalRank }) => customLimit == null || (finalRank != null && finalRank <= customLimit),
+      );
+      registrations.sort((a, b) => (a.finalRank ?? Infinity) - (b.finalRank ?? Infinity) || a.id.localeCompare(b.id));
+      if (!registrations.length) writeRow('待定', '—', '手动设置', '待定');
+      for (const registration of registrations) {
+        writeRow(
+          registration.finalRank == null ? '未设置' : `第${registration.finalRank}名`,
+          registrationName(registration),
+          '手动设置',
+          registration.finalRank == null ? '待定' : '已确定',
+          registration.id,
+        );
+      }
+      continue;
+    }
+
     // 第二阶段排名（抽签时指定的名次）优先。
-    const stageRankings = event.secondStage?.rankings ?? [];
+    const stageRankings = (event.secondStage?.rankings ?? [])
+      .filter(({ rank }) => rank <= secondStageRankingLimit(event.secondStage));
     if (stageRankings.length) {
       for (const item of [...stageRankings].sort((a, b) => a.rank - b.rank)) {
         const registration = item.entrantId ? regMap.get(item.entrantId) : null;
         writeRow(`第${item.rank}名`, registrationName(registration) || item.entrantNameSnapshot || '待定', '第二阶段排名', '已确定', item.entrantId);
       }
+      continue;
+    }
+    if (customLimit != null) {
+      writeRow('待定', '—', '第二阶段排名', '待定');
       continue;
     }
 
@@ -2005,14 +2017,14 @@ const PLACEMENT_POS: Record<number, { col: number; row: number }> = {
   12: { col: 2, row: 23 },
 };
 
-function placementRoundLabel(no: number, top6: boolean) {
+function placementRoundLabel(no: number, rankLimit: number) {
   if (no <= 4) return '前8初始赛';
   if (no === 5 || no === 6) return '1-4 半决赛';
-  if (no === 7) return '1-2名决赛';
-  if (no === 8) return '3-4名决赛';
-  if (no === 9 || no === 10) return top6 ? '5-6 资格赛' : '5-8 半决赛';
-  if (no === 11) return '5-6名决赛';
-  return '7-8名决赛';
+  if (no === 7) return rankLimit === 1 ? '冠军决赛' : '1-2名决赛';
+  if (no === 8) return rankLimit === 3 ? '第3名决赛' : '3-4名决赛';
+  if (no === 9 || no === 10) return rankLimit < 7 ? '资格赛' : '5-8 半决赛';
+  if (no === 11) return rankLimit === 5 ? '第5名决赛' : '5-6名决赛';
+  return rankLimit === 7 ? '第7名决赛' : '7-8名决赛';
 }
 
 type NameResolver = (id: string | null, snapshot: string | null, source: string | null) => string;
@@ -2024,7 +2036,7 @@ function renderSecondStagePlacement(
   stage: ExportSecondStage,
   regMap: Map<string, ExportRegistration>,
 ) {
-  const top6 = stage.rankingMode === 'TOP_6';
+  const rankLimit = secondStageRankingLimit(stage);
   const displayName: NameResolver = (id, snapshot, source) => {
     const reg = id ? regMap.get(id) ?? null : null;
     if (reg) return reg.teamName?.trim() || registrationName(reg) || snapshot || source || '待定';
@@ -2036,7 +2048,7 @@ function renderSecondStagePlacement(
   // A-H 签位表（后台指定）。
   const slots = [...stage.slots].sort((a, b) => SLOT_ORDER.indexOf(a.slot) - SLOT_ORDER.indexOf(b.slot));
   if (slots.length) {
-    ws.getCell(row, 1).value = `A-H 签位（${stage.rankingMode === 'TOP_6' ? '取前6名' : '取前8名'}，后台手动指定）`;
+    ws.getCell(row, 1).value = `A-H 签位（取前${rankLimit}名，后台手动指定）`;
     ws.getCell(row, 1).font = { bold: true };
     row += 1;
     for (const slot of slots) {
@@ -2065,7 +2077,7 @@ function renderSecondStagePlacement(
   const bracketTop = row;
   const matchNos = Object.keys(PLACEMENT_POS)
     .map(Number)
-    .filter((no) => !(top6 && no === 12));
+    .filter((no) => includesSecondStageMatch(no, rankLimit));
   let maxRel = 0;
   for (const no of matchNos) {
     const pos = PLACEMENT_POS[no];
@@ -2075,25 +2087,21 @@ function renderSecondStagePlacement(
       1 + pos.col * 7,
       no,
       byNo.get(no),
-      placementRoundLabel(no, top6),
+      placementRoundLabel(no, rankLimit),
       displayName,
       scheduleMeta(formalMatchByNo.get(no)),
     );
     maxRel = Math.max(maxRel, pos.row + 3);
   }
-  const dividerCell = ws.getCell(bracketTop + 16, 1 + 7);
-  dividerCell.value = '▲ 1-4名争夺区 ／ ▼ 5-8名争夺区';
-  dividerCell.font = { italic: true, size: 9, color: { argb: 'FF6B7280' } };
+  if (rankLimit >= 5) {
+    const dividerCell = ws.getCell(bracketTop + 16, 1 + 7);
+    dividerCell.value = `▲ 1-4名争夺区 ／ ▼ ${rankLimit === 5 ? '第5' : `5-${rankLimit}`}名争夺区`;
+    dividerCell.font = { italic: true, size: 9, color: { argb: 'FF6B7280' } };
+  }
   row = bracketTop + maxRel + 1;
 
-  if (top6) {
-    ws.getCell(row, 1).value = '本项目仅取前6名，不进行第7、第8名排位赛。';
-    ws.getCell(row, 1).font = { italic: true, size: 9, color: { argb: 'FFB45309' } };
-    row += 2;
-  }
-
   // 最终排名（如已产生）。
-  const rankings = [...stage.rankings].filter((r) => !top6 || r.rank <= 6).sort((a, b) => a.rank - b.rank);
+  const rankings = stage.rankings.filter((r) => r.rank <= rankLimit).sort((a, b) => a.rank - b.rank);
   if (rankings.length) {
     ws.getCell(row, 1).value = '最终排名';
     ws.getCell(row, 1).font = { bold: true };

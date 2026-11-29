@@ -9,6 +9,7 @@ import { SECOND_STAGE_FORMAL_ROUND_NO_BASE } from '../common/second-stage-bracke
 import * as ExcelJS from 'exceljs';
 import { applyFinalRankings, teamStandings } from '../common/final-rankings';
 import { isByeMatch, knockoutPlacements } from '../common/knockout-placement';
+import { secondStageRankingLimit } from '../common/second-stage-bracket';
 import { groupSizesFromGroupMatches } from '../common/knockout-skeleton';
 import { buildOrderbookWorkbook, eventImageParts, eventMatchCodes, teamCompetitionEvents, type EventImageStage } from './orderbook-workbook';
 import { bracketTreeSection, formatBracketGeneratedAt, renderStagesSvg, sheetSection } from './bracket-svg';
@@ -197,6 +198,7 @@ type ExportSecondStage = {
   status: string;
   mode: string;
   rankingMode: string;
+  rankingLimit?: number | null;
   slots: ExportSecondStageSlot[];
   matches: ExportSecondStageMatch[];
   rankings: Array<{ rank: number; entrantId: string | null; entrantNameSnapshot: string | null }>;
@@ -212,6 +214,7 @@ type ExportEvent = {
   /** 报名表导出用：所属组别的报名字段配置（决定加不加身份证号、邮箱列）。 */
   group?: { fieldRules: Prisma.JsonValue | null } | null;
   format?: string;
+  rankingLimit?: number | null;
   qualifiersPerGroup?: number | null;
   /** 各组人数（组别代码 → 人数）。按阶段导出第二阶段时 matches 里没有小组赛场次，出线前的对阵骨架按它画。 */
   groupSizes?: Record<string, number>;
@@ -552,6 +555,7 @@ export class ExportsService {
             status: true,
             mode: true,
             rankingMode: true,
+            rankingLimit: true,
             slots: {
               orderBy: { sortOrder: 'asc' },
               select: { slot: true, sortOrder: true, entrantId: true, entrantNameSnapshot: true },
@@ -846,6 +850,7 @@ export class ExportsService {
             entrantType: true,
             groupLabel: true,
             format: true,
+            rankingLimit: true,
             qualifiersPerGroup: true,
             registrations: {
               where: { status: RegistrationStatus.APPROVED },
@@ -934,6 +939,7 @@ export class ExportsService {
                 status: true,
                 mode: true,
                 rankingMode: true,
+                rankingLimit: true,
                 slots: {
                   orderBy: { sortOrder: 'asc' },
                   select: { slot: true, sortOrder: true, entrantId: true, entrantNameSnapshot: true },
@@ -1208,7 +1214,10 @@ export class ExportsService {
 
     for (const event of tournament.events) {
       const origins = new Map(event.registrations.map((registration) => [registration.id, registration.mixOrigin ?? '']));
+      const rankingLimit = event.rankingLimit ?? 8;
       for (const row of this.eventStandings(event)) {
+        // 成绩册只列前 1-8 名；没设上限的项目保持原样。
+        if (rankingLimit != null && (row.rank == null || row.rank > rankingLimit)) continue;
         rows.push([
           tournament.name,
           eventExportLabel(event),
@@ -1601,9 +1610,20 @@ export class ExportsService {
       }
     }
 
+    if (event.secondStage?.rankingLimit != null) {
+      const limit = secondStageRankingLimit(event.secondStage);
+      const ranks = new Map(event.secondStage.rankings.map((entry) => [entry.entrantId, entry.rank]));
+      return applyFinalRankings(
+        rows.map((row) => ({ ...row, rank: ranks.get(row.id) ?? null })),
+        event.registrations,
+      ).filter((row) => row.rank != null && row.rank <= limit)
+        .sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
+    }
+
     // 淘汰赛名次优先：按决赛/季军赛/各轮负者折算，而不是按胜场数排
     //（小组赛全胜、淘汰赛首轮出局的人不该排在冠军前面）。
     if (!event.registrations.some((registration) => registration.finalRank != null)) {
+      // 没有最后名次时才回退到淘汰赛推算；有 finalRank 时一律以最后名次为准。
       const placements = knockoutPlacements(event.matches);
       if (placements.decided) {
         const byId = new Map(rows.map((row) => [row.id, row]));

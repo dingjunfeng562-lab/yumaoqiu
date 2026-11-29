@@ -14,7 +14,7 @@ class ConfirmResultsResetDto {
 
 @Controller()
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(Role.ROOT)
+@Roles(Role.ADMIN, Role.ROOT)
 export class ResultsResetController {
   constructor(private readonly results: ResultsResetService) {}
 

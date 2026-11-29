@@ -1,7 +1,8 @@
-import { Controller, Post, Body, Get, Delete, Param, UseGuards, Patch, Req, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Controller, Post, Body, Get, Delete, Param, UseGuards, Patch, Req, ServiceUnavailableException } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { canEnterDuringMaintenance, MaintenanceService } from '../maintenance/maintenance.service';
 import { ChangePasswordDto } from './dto/change-password.dto';
+import { BatchPasswordsDto } from './dto/batch-passwords.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { RolesGuard } from './roles.guard';
 import { Roles } from './roles.decorator';
@@ -128,6 +129,22 @@ export class AuthController {
   @Post('users/photographer')
   createPhotographer(@Body() dto: CreateUserDto, @Req() req: RequestWithUser) {
     return this.authService.createPhotographer(dto.username, dto.email, dto.password, req.user);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Get('users/stats')
+  userStats(@Req() req: RequestWithUser) {
+    return this.authService.userStats(req.user);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.ROOT)
+  // 批量设置密码：前端统一用 POST + userIds（历史版本用 PATCH + ids，已修正）。
+  @Post('users/passwords')
+  setUserPasswords(@Body() dto: BatchPasswordsDto, @Req() req: RequestWithUser) {
+    if (!dto.userIds?.length) throw new BadRequestException('请选择账号');
+    return this.authService.setUserPasswords(req.user, dto.userIds, dto.newPassword);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)

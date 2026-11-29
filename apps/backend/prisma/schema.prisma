@@ -21,6 +21,18 @@ enum PhotoCategory {
   AWARD
 }
 
+enum PhotoManagementRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REVOKED
+}
+
+enum PhotoManagementTargetType {
+  TOURNAMENT
+  ACTIVITY
+}
+
 enum UserStatus {
   ACTIVE
   DISABLED
@@ -68,6 +80,8 @@ enum TeamCompetitionFormat {
   ROUND_ROBIN            // 单组循环赛（所有队伍打一遍）
   GROUP_ROUND_ROBIN      // 多组循环赛
   GROUP_PLUS_KNOCKOUT    // 小组+淘汰赛
+  GROUP_PLUS_KNOCKOUT_STD // 小组+淘汰赛（标准出线抽签）
+  CHASE                  // 追分赛：累计分，先到目标分赢一局，局内到节点换人
 }
 
 // 团体淘汰赛第三名的决出方式
@@ -206,6 +220,10 @@ enum PaymentStatus {
   PAID
   WAIVED
 }
+enum PaymentCollectionMethod {
+  MANUAL
+  ONLINE
+}
 
 model InviteCode {
   id           String   @id @default(cuid())
@@ -268,6 +286,7 @@ model User {
   approvedPhotoActivities PhotoActivity[] @relation("PhotoActivityApprover")
   photoOperationLogs PhotoOperationLog[]
   photoUploadGrants PhotoUploadGrant[]
+  photoManagementRequests PhotoManagementRequest[]
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
 
@@ -275,12 +294,14 @@ model User {
   @@index([status])
   @@index([inviteCodeId])
   @@index([managerId])
+  refereeCourtAssignments RefereeCourtAssignment[]
 }
 
 model Announcement {
   id          String    @id @default(cuid())
   title       String    @db.VarChar(120)
   content     String    @db.Text
+  targetRole  Role?
   displayMode String    @default("popup") @db.VarChar(24)
   scope       String    @default("global") @db.VarChar(24)
   frequency   String    @default("every_visit") @db.VarChar(24)
@@ -442,6 +463,8 @@ model Tournament {
 
   @@index([approvalStatus, isPublished])
   @@index([submittedById])
+  /// 扫码授权的裁判是否可以直接看到全部场地；关闭后只能看管理员在「裁判场地分配」里指定的场地。
+  refereeScanAllCourts Boolean @default(true)
 }
 
 // 每个赛事每个组别一份收费设置。金额单位为分。
@@ -454,6 +477,7 @@ model TournamentPaymentSetting {
   tournament   Tournament  @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
   entrantType  EntrantType
   enabled      Boolean     @default(false)
+  collectionMethod PaymentCollectionMethod @default(MANUAL)
   singlesFee   Int         @default(0)
   doublesFee   Int         @default(0)
   teamFee      Int         @default(0)
@@ -490,6 +514,38 @@ model PaymentLog {
   @@index([tournamentId, createdAt])
   @@index([registrationId])
   @@index([teamId])
+}
+
+// Online attempts survive registration removal so a verified charge can still be reconciled.
+model OnlineRegistrationPayment {
+  id             String    @id @default(cuid())
+  registrationId String    @unique
+  tournamentId   String
+  eventId        String
+  groupId        String
+  userId         String
+  projectId      String?
+  skuId          String
+  priceVersion   Int
+  priceFen       Int
+  feeFen         Int
+  quotaUnit      String?   @db.VarChar(5)
+  quotaAmount    Int?
+  callbackUrl    String    @db.VarChar(512)
+  purchaseAt     DateTime?
+  purchaseUrl    String?   @db.Text
+  purchaseExpiresAt DateTime?
+  consumeAt      DateTime?
+  consumeConfirmedAt DateTime?
+  checkedAt      DateTime?
+  tradeNo        String?   @unique @db.VarChar(128)
+  settledAt      DateTime?
+  reviewReason   String?   @db.VarChar(80)
+  nextCheckAt    DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([nextCheckAt])
+  @@index([tournamentId, settledAt])
 }
 
 enum BroadcastStatus {
@@ -796,6 +852,32 @@ model PhotoOperationLog {
   @@index([operatorId])
 }
 
+model PhotoManagementRequest {
+  id                String                       @id @default(cuid())
+  applicantId       String?
+  applicant         User?                        @relation(fields: [applicantId], references: [id], onDelete: SetNull)
+  applicantName     String                       @db.VarChar(64)
+  targetType        PhotoManagementTargetType
+  targetId          String
+  targetName        String                       @db.VarChar(255)
+  purpose           String                       @db.VarChar(500)
+  status            PhotoManagementRequestStatus @default(PENDING)
+  // MySQL allows multiple NULLs in a unique index. Closed requests keep their history.
+  active            Boolean?                     @default(true)
+  createdAt         DateTime                     @default(now())
+  reviewedById      String?
+  reviewedByName    String?                      @db.VarChar(64)
+  reviewedAt        DateTime?
+  reviewReason      String?                      @db.VarChar(500)
+  revokedById       String?
+  revokedByName     String?                      @db.VarChar(64)
+  revokedAt         DateTime?
+  revokeReason      String?                      @db.VarChar(500)
+
+  @@unique([applicantId, targetType, targetId, active], map: "PhotoManagementRequest_active_target_key")
+  @@index([status, createdAt])
+}
+
 model PhotoUploadGrant {
   id           String         @id @default(cuid())
   userId       String
@@ -880,6 +962,7 @@ model SecondStage {
   status       SecondStageStatus      @default(NOT_STARTED)
   mode         SecondStageMode        @default(MANUAL_BY_REFEREE)
   rankingMode  SecondStageRankingMode @default(TOP_8) @map("ranking_mode")
+  rankingLimit Int?                   @map("ranking_limit")
   confirmedAt  DateTime?              @map("confirmed_at")
   finishedAt   DateTime?              @map("finished_at")
   createdBy    String?                @map("created_by")
@@ -1111,6 +1194,10 @@ model TeamCompetition {
   
   // 新增：赛制类型
   format TeamCompetitionFormat @default(SINGLE_ELIMINATION)
+
+  // 追分赛（format=CHASE）配置：
+  // { target: 55, breakpoints: [11,22,33,44], deuce: false, gamesToWin: 2, allowMultiEntry: true }
+  chaseConfig Json?
   
   // 新增：小组赛配置
   groupCount Int? // 分组数量，null表示单组或不分组
@@ -1215,6 +1302,8 @@ model TeamMatch {
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
+  chaseGames        TeamChaseGame[]
+
   @@unique([teamCompetitionId, roundNo, matchNo])
   @@index([teamCompetitionId, status])
   @@index([winnerTeamId])
@@ -1299,6 +1388,7 @@ model Match {
   side2Id               String?
   refereeId             String?
   referee               User?                @relation(fields: [refereeId], references: [id])
+  refereeClaimExpiresAt DateTime?
   venueId               String?
   venue                 Venue?               @relation(fields: [venueId], references: [id])
   scheduledAt           DateTime?
@@ -1328,6 +1418,7 @@ model Match {
   @@index([eventId, roundNo, matchNo])
   @@index([teamMatchId, teamCompetitionItemId])
   @@index([refereeId])
+  @@index([refereeClaimExpiresAt])
   @@index([venueId, scheduledAt])
   @@index([scheduledAt])
 }
@@ -1430,6 +1521,7 @@ model Venue {
   allowedGroups GroupVenue[]
   allowedEvents EventVenue[]
   broadcasts   BroadcastSession[]
+  refereeAssignments RefereeCourtAssignment[]
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
@@ -1693,6 +1785,12 @@ model UsageMetric {
   @@map("usage_metrics")
 }
 
+model PublicCompetitionOrder {
+  id         Int    @id
+  mode       String @db.VarChar(32)
+  orderedIds Json
+}
+
 // 全服维护：单行配置（id 固定为 default）。开启后除管理员、超级管理员外，
 // 前台所有页面都显示维护页；后端只有超级管理员能做写操作。
 model SystemMaintenance {
@@ -1740,4 +1838,81 @@ model DrawGroupMember {
   @@index([drawGroupId])
   @@index([entrantId])
   @@map("draw_group_member")
+}
+
+
+// 追分赛：一场团体赛由若干「局」组成（默认三局两胜），每局累计到目标分
+model TeamChaseGame {
+  id           String    @id @default(cuid())
+  teamMatchId  String
+  teamMatch    TeamMatch @relation(fields: [teamMatchId], references: [id], onDelete: Cascade)
+  gameNo       Int
+  target       Int       @default(55)
+  /// 换人节点，如 [11,22,33,44]；长度 = 项目数 - 1
+  breakpoints  Json?
+  status       String    @default("PENDING")
+  side1Score   Int       @default(0)
+  side2Score   Int       @default(0)
+  /// 当前打到第几个项目（0 起）
+  segmentIndex Int       @default(0)
+  /// 当前发球方：1 / 2
+  servingSide  Int?
+  winnerTeamId String?
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  segments     TeamChaseSegment[]
+  undoes       TeamChaseUndo[]
+
+  @@unique([teamMatchId, gameNo])
+  @@index([teamMatchId])
+}
+
+// 追分赛每加一分前的完整快照，用于裁判端减分/撤销。
+model TeamChaseUndo {
+  id        String        @id @default(cuid())
+  gameId    String
+  game      TeamChaseGame @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  side      Int
+  snapshot  Json
+  createdAt DateTime      @default(now())
+
+  @@index([gameId, createdAt])
+}
+
+// 追分赛：一局里的每个项目（段）以及双方上场队员
+model TeamChaseSegment {
+  id             String        @id @default(cuid())
+  gameId         String
+  game           TeamChaseGame @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  idx            Int
+  itemId         String?
+  side1Player1Id String?
+  side1Player2Id String?
+  side2Player1Id String?
+  side2Player2Id String?
+  side1Score     Int           @default(0)
+  side2Score     Int           @default(0)
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@unique([gameId, idx])
+  @@index([gameId])
+}
+
+/// 裁判 ↔ 场地分配：固定某裁判只能执裁这几个场地。
+model RefereeCourtAssignment {
+  venueId    String
+  userId     String
+  assignedAt DateTime @default(now())
+
+  venue Venue @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([venueId, userId])
+  @@index([userId])
+  @@map("referee_court_assignment")
 }

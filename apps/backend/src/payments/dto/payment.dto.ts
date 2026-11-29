@@ -1,10 +1,12 @@
 import { Type } from 'class-transformer';
+import { PaymentCollectionMethod } from '@prisma/client';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsBoolean,
   IsDateString,
+  IsEnum,
   IsIn,
   IsInt,
   IsOptional,
@@ -22,6 +24,10 @@ const MAX_FEE = 10_000_000;
 export class UpdatePaymentSettingDto {
   @IsBoolean()
   enabled: boolean;
+
+  @IsOptional()
+  @IsEnum(PaymentCollectionMethod)
+  collectionMethod?: PaymentCollectionMethod;
 
   @Type(() => Number)
   @IsInt()

@@ -104,13 +104,18 @@ export type MatchView = {
   scoreText: string;
   hasBothSides: boolean;
   isSecondStage: boolean;
+  scoringRule: string;
+  customGamePoint: number | null;
+  customGameCap: number | null;
+  customGamesToWin: number | null;
+  appliedStage: string | null;
 };
 
 const matchInclude = {
   games: { orderBy: { gameNo: 'asc' } },
   venue: { select: { id: true, name: true, isActive: true, sortOrder: true } },
   referee: { select: { id: true, username: true } },
-  event: { select: { id: true, type: true, format: true } },
+  event: { select: { id: true, type: true, format: true, scoringRule: true, scoringMode: true, customGamePoint: true, customGameCap: true, customGamesToWin: true, stageScoringRules: true } },
   teamCompetitionItem: {
     select: { id: true, eventType: true, sortOrder: true },
   },
@@ -125,6 +130,7 @@ const matchInclude = {
       team1Wins: true,
       team2Wins: true,
       winnerTeamId: true,
+      teamCompetition: { select: { scoringRule: true, scoringMode: true, customGamePoint: true, customGameCap: true, customGamesToWin: true } },
       team1: { select: { id: true, name: true } },
       team2: { select: { id: true, name: true } },
     },
@@ -528,7 +534,7 @@ export class MatchManagementService {
 
     await this.prisma.match.update({
       where: { id: matchId },
-      data: { refereeId: null },
+      data: { refereeId: null, refereeClaimExpiresAt: null },
     });
     this.logger.log(
       `release-referee match=${matchId} referee=${match.refereeId} actor=${actorId ?? '-'} force=${Boolean(options.force)}`,
@@ -654,6 +660,32 @@ export class MatchManagementService {
         : isSecondStage
           ? `第二阶段 · ${roundLabel(match.round)}`
           : roundLabel(match.round);
+    const effectiveScoring = this.scoring.resolveMatchScoring({
+      round: match.round,
+      roundNo: match.roundNo,
+      matchNo: match.matchNo,
+      event: match.event
+        ? {
+            scoringRule: match.event.scoringRule,
+            scoringMode: match.event.scoringMode,
+            customGamePoint: match.event.customGamePoint,
+            customGameCap: match.event.customGameCap,
+            customGamesToWin: match.event.customGamesToWin,
+            stageScoringRules: match.event.stageScoringRules,
+          }
+        : null,
+      teamMatch: teamMatch?.teamCompetition
+        ? {
+            teamCompetition: {
+              scoringRule: teamMatch.teamCompetition.scoringRule,
+              scoringMode: teamMatch.teamCompetition.scoringMode,
+              customGamePoint: teamMatch.teamCompetition.customGamePoint,
+              customGameCap: teamMatch.teamCompetition.customGameCap,
+              customGamesToWin: teamMatch.teamCompetition.customGamesToWin,
+            },
+          }
+        : null,
+    });
 
     return {
       id: match.id,
@@ -700,6 +732,11 @@ export class MatchManagementService {
         .join(' / '),
       hasBothSides: Boolean(match.side1Id && match.side2Id),
       isSecondStage,
+      scoringRule: effectiveScoring.scoringRule,
+      customGamePoint: effectiveScoring.customGamePoint,
+      customGameCap: effectiveScoring.customGameCap,
+      customGamesToWin: effectiveScoring.customGamesToWin,
+      appliedStage: effectiveScoring.appliedStage,
     };
   }
 }

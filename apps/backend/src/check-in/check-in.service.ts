@@ -121,8 +121,11 @@ export class CheckInService {
         orderBy: [{ scheduledAt: 'asc' }, { roundNo: 'asc' }, { matchNo: 'asc' }, { id: 'asc' }],
       }),
     ]);
-    // 空位（单项比赛双方都还没定、未开始：预排的淘汰赛空位、等前一轮结果的淘汰赛）签不了到，不显示。
-    const visible = matches.filter((match) => !(match.eventId && !match.side1Id && !match.side2Id && match.status === 'PENDING'));
+    // 已排出场地/时间的淘汰赛即使双方还没定，也要出现在签到看板（显示「选手待定」）；
+    // 只有既没对手又没排时间的那种纯空签位不显示，避免几十个空位刷屏。
+    const visible = matches.filter((match) => !(
+      match.eventId && !match.side1Id && !match.side2Id && match.status === 'PENDING' && !match.scheduledAt
+    ));
     const registrations = await this.registrations(this.prisma, visible, tournamentId);
     return {
       tournament: { id: tournament.id, name: tournament.name, startDate: tournament.startDate, endDate: tournament.endDate,

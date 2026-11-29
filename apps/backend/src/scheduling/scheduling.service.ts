@@ -20,6 +20,8 @@ import {
 } from '../common/knockout-skeleton';
 import { AutoScheduleDto, ClearScheduleDto, CreateVenueDto, KNOCKOUT_ROUND_CODES, KnockoutPlaceholdersDto, UpdateMatchScheduleDto, UpdateVenueDto, SaveGroupVenuesDto } from './dto/scheduling.dto';
 import { ScoringGateway } from '../scoring/scoring.gateway';
+import type { Tournament, Venue } from '@prisma/client';
+import type { BoardMoveDto } from './dto/scheduling.dto';
 import {
   SECOND_STAGE_FORMAL_ROUND_NO_BASE,
   isSecondStageFormalRoundNo,
@@ -124,6 +126,24 @@ type ConflictItem = {
   message: string;
 };
 
+type BoardContext = { tournament: Tournament; all: ScheduleMatch[]; venues: Venue[] };
+
+function boardPlacement(m: ScheduleMatch) {
+  return { matchId: m.id, scheduledAt: m.scheduledAt?.toISOString() ?? null, venueId: m.venueId,
+    durationMinutes: m.durationMinutes, scheduleLocked: m.scheduleLocked, scheduleOverride: m.scheduleOverride,
+    dateOverride: m.dateOverride, unscheduledReason: m.unscheduledReason };
+}
+
+function boardVersion({ tournament: t, venues, all }: BoardContext) {
+  const matches = [...all].sort((a,b) => a.id.localeCompare(b.id)).map(m => [
+    boardPlacement(m), m.status, m.startedAt, m.teamMatchId, m.matchNo, m.isBye,
+    m.side1?.playerIds, m.side2?.playerIds, m.team1Id, m.team2Id, m.allowedDates,
+    m.allowedVenueIds && [...m.allowedVenueIds].sort(), m.dependencyMatchIds,
+  ]);
+  return createHash('sha256').update(JSON.stringify([t.id, t.startDate, t.endDate, t.schedulingSettings,
+    t.dailyStartTime, t.dailyEndTime, t.breakMinutes, venues.map(v => [v.id,v.isActive]), matches])).digest('hex');
+}
+
 type BusyInterval = {
   start: number;
   end: number;
@@ -173,7 +193,7 @@ export class SchedulingService {
   }
 
   private async audit(tournamentId: string, action: string, before: unknown, after: unknown, actorId?: string) {
-    await this.prisma.scheduleOperationLog.create({ data: {
+    return this.prisma.scheduleOperationLog.create({ data: {
       tournamentId, action, actorId,
       before: JSON.parse(JSON.stringify(before)) as Prisma.InputJsonValue,
       after: JSON.parse(JSON.stringify(after)) as Prisma.InputJsonValue,
@@ -351,7 +371,7 @@ export class SchedulingService {
     });
   }
 
-  async getSchedule(tournamentId: string, eventId?: string) {
+  async getSchedule(tournamentId: string, eventId?: string, actorId?: string) {
     const tournament = await this.ensureTournament(tournamentId);
     const [venues, allMatches, groups] = await Promise.all([
       this.listVenues(tournamentId),
@@ -369,12 +389,17 @@ export class SchedulingService {
         conflictMap.set(matchId, list);
       }
     }
+    const version = boardVersion({ tournament, venues, all: allMatches });
 
     return {
       groups,
       // 「组别场地与日期」里比赛日期的可选范围：赛事开始到结束的每一天。
       tournamentDays: this.tournamentDays(tournament),
       teamCourtLimits: eventId ? [] : await this.teamCourtLimits(tournamentId),
+      boardVersion: version,
+      boardGap: (tournament.schedulingSettings as { breakMinutes?: number } | null)?.breakMinutes ?? tournament.breakMinutes,
+      // 刷新后仍能撤回上一步：只有「本人最近一次调场」且排程板没被别人改动过才返回。
+      undoable: actorId ? await this.undoableOperation(tournamentId, actorId, version) : null,
       venues,
       matches: matches.map((match) => ({
         ...match,
@@ -970,10 +995,101 @@ export class SchedulingService {
     });
   }
 
-  private async manualPlan(tournamentId: string, matchId: string, dto: UpdateMatchScheduleDto) {
+  private async boardContext(tournamentId: string): Promise<BoardContext> {
     const [tournament, all, venues] = await Promise.all([
       this.ensureTournament(tournamentId), this.loadScheduleMatches(tournamentId), this.listVenues(tournamentId),
     ]);
+    return { tournament, all, venues };
+  }
+
+  private async writeBoardRows(before: ScheduleMatch[], changes: ReturnType<typeof boardPlacement>[]) {
+    const originals = new Map(before.map(m => [m.id, m]));
+    for (const { matchId, ...data } of changes) {
+      const original = originals.get(matchId);
+      if (!original || original.isBye) throw new ConflictException('场次已变化，请刷新排程板');
+      const { count } = await this.prisma.match.updateMany({ where: {
+        id: matchId, status: MatchStatus.PENDING, startedAt: null, venueId: original.venueId,
+        scheduledAt: original.scheduledAt, durationMinutes: original.durationMinutes, scheduleLocked: original.scheduleLocked,
+        scheduleOverride: original.scheduleOverride, dateOverride: original.dateOverride,
+      }, data });
+      if (count !== 1) throw new ConflictException('场次已开赛或被其他管理员调整，请刷新排程板');
+    }
+  }
+
+  async moveOnBoard(tournamentId: string, dto: BoardMoveDto, actorId: string) {
+    return this.withScheduleTransaction(tournamentId, async service => {
+      const ctx = await service.boardContext(tournamentId);
+      if (boardVersion(ctx) !== dto.version) throw new ConflictException('排程板已有更新，请重新选择比赛');
+      const source = ctx.all.find(m => m.id === dto.matchId);
+      const target = dto.targetMatchId ? ctx.all.find(m => m.id === dto.targetMatchId) : undefined;
+      if (!source || (dto.targetMatchId && !target)) throw new NotFoundException('场次不属于当前赛事');
+      if (source.isBye || target?.isBye) throw new BadRequestException('轮空场次无需排程');
+      if (target && (target.id === source.id || (source.teamMatchId && target.teamMatchId === source.teamMatchId))) {
+        throw new BadRequestException('同一场对阵不能与自身互换');
+      }
+      if (!target && (!dto.venueId || !dto.scheduledAt)) throw new BadRequestException('请选择目标场地和开始时间');
+      const plan = (m: ScheduleMatch, venueId: string | null, scheduledAt: string | null) =>
+        service.manualPlan(tournamentId, m.id, { venueId, scheduledAt, allowOutsideGroup: dto.allowOutsideGroup }, ctx);
+      const forward = await plan(source, target ? target.venueId : dto.venueId!, target ? target.scheduledAt?.toISOString() ?? null : dto.scheduledAt!);
+      const plans = [forward];
+      if (target) plans.push(await plan(target, source.venueId, source.scheduledAt?.toISOString() ?? null));
+      const changes = plans.flatMap(p => p.changes);
+      const changed = new Map(changes.map(m => [m.id, m]));
+      const final = ctx.all.map(m => changed.get(m.id) ?? m);
+      const gap = (ctx.tournament.schedulingSettings as { breakMinutes?: number } | null)?.breakMinutes ?? ctx.tournament.breakMinutes;
+      const conflicts = [...plans.flatMap(p => p.conflicts), ...service.detectPlacementConflicts(final, gap).filter(c => c.matchIds.some(id => changed.has(id)))];
+      const uniqueConflicts = [...new Map(conflicts.filter(c => c.type === 'VENUE' || c.type === 'PLAYER')
+        .map(c => [`${c.type}:${[...c.matchIds].sort().join(',')}:${c.message}`, c])).values()];
+      const hardConflict = conflicts.find(c => c.type === 'DEPENDENCY');
+      if (hardConflict) throw new ConflictException(hardConflict.message);
+      if (uniqueConflicts.length && !dto.confirmConflicts) {
+        throw new ConflictException({
+          code: 'SCHEDULE_CONFLICT_CONFIRMATION_REQUIRED',
+          message: '调整后存在排程冲突，确认后仍可保存',
+          conflicts: uniqueConflicts,
+        });
+      }
+      const outside = plans.find(p => p.outsideGroup);
+      if (outside && !dto.allowOutsideGroup) throw new BadRequestException(service.outsideRuleMessage(outside));
+      const before = plans.flatMap(p => p.before);
+      const rows = changes.map(boardPlacement);
+      await service.writeBoardRows(before, rows);
+      const version = boardVersion({ ...ctx, all: final });
+      const log = await service.audit(tournamentId, target ? 'BOARD_SWAP' : 'BOARD_MOVE', before.map(boardPlacement), { version, rows }, actorId);
+      return { operationId: log.id, version, count: rows.length };
+    });
+  }
+
+  /** 排程板「撤回上一步」：仅当赛事最新一条操作是本人做的调场、且排程板版本未变时可用。 */
+  private async undoableOperation(tournamentId: string, actorId: string, version: string) {
+    const log = await this.prisma.scheduleOperationLog.findFirst({
+      where: { tournamentId },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, actorId: true, action: true, after: true },
+    });
+    if (!log || log.actorId !== actorId || !['BOARD_SWAP', 'BOARD_MOVE'].includes(log.action)) return null;
+    const after = log.after as { version?: string } | null;
+    return after?.version === version ? { operationId: log.id, version } : null;
+  }
+
+  async undoBoardMove(tournamentId: string, operationId: string, actorId: string) {
+    return this.withScheduleTransaction(tournamentId, async service => {
+      const log = await service.prisma.scheduleOperationLog.findFirst({ where: { tournamentId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+      if (log?.id !== operationId || log.actorId !== actorId || !['BOARD_SWAP','BOARD_MOVE'].includes(log.action)) {
+        throw new ConflictException('只能撤销本人最近一次且尚未被后续操作更改的调场');
+      }
+      const ctx = await service.boardContext(tournamentId);
+      const after = log.after as { version: string; rows: ReturnType<typeof boardPlacement>[] };
+      if (boardVersion(ctx) !== after.version) throw new ConflictException('比赛状态、排程或规则已变化，无法撤销');
+      const rows = log.before as ReturnType<typeof boardPlacement>[];
+      await service.writeBoardRows(ctx.all, rows);
+      await service.audit(tournamentId, 'BOARD_UNDO', after.rows, rows, actorId);
+      return { count: rows.length };
+    });
+  }
+
+  private async manualPlan(tournamentId: string, matchId: string, dto: UpdateMatchScheduleDto, board?: BoardContext) {
+    const { tournament, all, venues } = board ?? await this.boardContext(tournamentId);
     const selected = all.find(m => m.id === matchId);
     if (!selected) throw new NotFoundException('场次不存在');
     if (selected.status !== MatchStatus.PENDING || selected.startedAt) throw new ConflictException('只能调整尚未开始的比赛');
@@ -1018,7 +1134,8 @@ export class SchedulingService {
     };
     const validate = (changes: ScheduleMatch[]): ConflictItem[] => {
       if (lockOnly) return [];
-      const conflicts = this.detectPlacementConflicts([...others, ...changes], gap).filter(c => c.matchIds.some(id => ids.has(id)));
+      // A board swap validates occupancy against both final placements together.
+      const conflicts = board ? [] as ConflictItem[] : this.detectPlacementConflicts([...others, ...changes], gap).filter(c => c.matchIds.some(id => ids.has(id)));
       if (selected.teamMatchId && changes[0]?.scheduledAt) {
         const lastFixed = fixed.filter(m => m.scheduledAt).sort((a, b) => this.endTime(b).getTime() - this.endTime(a).getTime())[0];
         const preservedGap = lastFixed?.scheduledAt && before[0]?.scheduledAt
@@ -1038,6 +1155,13 @@ export class SchedulingService {
       return conflicts;
     };
     let start = parsed;
+    if (board && start && selected.teamMatchId) {
+      // The dragged card is the anchor, even when it is a later child.
+      for (const m of before) {
+        if (m.id === selected.id) break;
+        start = this.addMinutes(start, -(m.durationMinutes + (gaps.get(m.id) ?? gap)));
+      }
+    }
     if (dto.findNextAvailable) {
       if (!venueId) throw new BadRequestException('请先选择场地');
       const minutes = before.reduce((sum, item, i) => sum + (item.id === matchId ? dto.durationMinutes ?? item.durationMinutes : item.durationMinutes) + (i < before.length - 1 ? gaps.get(item.id) ?? gap : 0), 0);
@@ -1074,7 +1198,7 @@ export class SchedulingService {
       return this.outsideGroupDates(m.allowedDates, m.scheduledAt)
         && !(original && m.scheduledAt && this.scheduleDay(original) === this.scheduleDay(m.scheduledAt));
     });
-    const venueOptions = venues.filter(v => v.isActive).map(v => {
+    const venueOptions = board ? [] : venues.filter(v => v.isActive).map(v => {
       const unavailable = fixedVenue && fixedVenue !== v.id ? '团体对阵已开赛，不能换场' : validate(project(v.id, start, reflow || dto.findNextAvailable))[0]?.message;
       return { id: v.id, name: v.name, inGroup: !selected.allowedVenueIds || selected.allowedVenueIds.includes(v.id), available: !unavailable, reason: unavailable ?? null };
     });

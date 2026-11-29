@@ -18,13 +18,13 @@ import {
   ScoreSheetStatus,
   ScoringMode,
   ScoringRule,
-  SecondStageRankingMode,
   SecondStageStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TeamCompetitionsService } from '../team-competitions/team-competitions.service';
+import { TeamChaseService } from '../team-chase/team-chase.service';
 import { ScoringGateway } from './scoring.gateway';
-import { isSecondStageFormalRoundNo } from '../common/second-stage-bracket';
+import { isSecondStageFormalRoundNo, secondStageRankingLimit } from '../common/second-stage-bracket';
 import { placeGroupQualifiers } from '../common/knockout-skeleton';
 import { SecondStageProgressService } from '../common/second-stage-progress.service';
 import { randomBytes } from 'node:crypto';
@@ -40,6 +40,7 @@ import type {
 import { groupCodeSortValue } from '../common/group-code';
 
 type AuthUser = AuthActor;
+type RefereeEvent = Omit<Prisma.MatchEventUncheckedCreateInput, 'matchId'>;
 
 type PlayerIndex = 1 | 2;
 /**
@@ -143,7 +144,7 @@ export type MatchScoringInput = {
   } } | null;
 };
 
-type MatchScoringConfig = {
+export type MatchScoringConfig = {
   scoringRule: ScoringRule;
   scoringMode: ScoringMode;
   customGamePoint: number | null;
@@ -187,6 +188,7 @@ const COURT_KEEP_NOTE_PREFIX = 'COURT_KEEP:';
 const RETIRE_NOTE_PREFIX = 'RETIRE:';
 const BLACK_CARD_NOTE_PREFIX = 'BLACK_CARD:';
 const SERVING_STATE_NOTE_PREFIX = 'RS:';
+const REFEREE_CLAIM_DURATION_MS = 3 * 60 * 60 * 1000;
 
 @Injectable()
 export class ScoringService {
@@ -197,6 +199,7 @@ export class ScoringService {
     private secondStageProgress: SecondStageProgressService,
     // 比赛结束签字（电子比分单）。可选注入，只为让直接 new 本服务的单测不用改。
     @Optional() private scoreSheets?: MatchScoreSheetService,
+    @Optional() private teamChase?: TeamChaseService,
   ) {}
 
   async listRefereeMatches(user: AuthUser) {
@@ -287,10 +290,111 @@ export class ScoringService {
   }
 
   private refereeLineupFilter(): Prisma.MatchWhereInput {
+    // 团体赛只要排出场地就应出现在裁判端：名单未填/未锁定时以「待填报」呈现，
+    // 真正开赛（进入记分）时再由 ensureMatchAccess 校验名单是否齐备。
     return { OR: [
       { teamMatchId: null },
-      { teamMatchId: { not: null }, status: { not: MatchStatus.CANCELLED }, lineupLocked: true, side1Id: { not: null }, side2Id: { not: null } },
+      { teamMatchId: { not: null }, status: { not: MatchStatus.CANCELLED } },
     ] };
+  }
+
+  /**
+   * 裁判场地范围：管理员不受限。
+   * 赛事里一条分配都没有时视为“未启用”，仍然放行（避免老赛事被锁死）。
+   */
+  private async refereeVenueScope(tournamentId: string, user: AuthUser): Promise<Set<string> | null> {
+    if (hasPermission(user, 'SCORING')) return null;
+    // 赛事开关：开启时扫码授权即可执裁全部场地；关闭时只能看分配给他的场地（没分配=什么都看不到）。
+    const tournament = await this.prisma.tournament.findUnique({
+      where: { id: tournamentId },
+      select: { refereeScanAllCourts: true },
+    });
+    if (!tournament) return null;
+    if (tournament.refereeScanAllCourts) return null;
+    const mine = await this.prisma.refereeCourtAssignment.findMany({
+      where: { userId: user.id, venue: { tournamentId } },
+      select: { venueId: true },
+    });
+    return new Set(mine.map((row) => row.venueId));
+  }
+
+  /** 管理端：某赛事下各裁判被分配的场地。 */
+  async getRefereeCourtAssignments(tournamentId: string, actor?: AuthActor) {
+    const [venues, grants, rows] = await Promise.all([
+      this.prisma.venue.findMany({
+        where: { tournamentId, isActive: true },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        select: { id: true, name: true },
+      }),
+      // 只列「已扫码授权本赛事」的裁判账号
+      this.prisma.refereeTournamentGrant.findMany({
+        where: { tournamentId },
+        select: { userId: true, user: { select: { id: true, username: true, role: true } } },
+      }),
+      this.prisma.refereeCourtAssignment.findMany({ where: { venue: { tournamentId } }, select: { venueId: true, userId: true } }),
+    ]);
+    // 只要该赛事给这个账号发过裁判授权，就列出来（有的是用管理员账号扫码执裁）。
+    const granted = grants
+      .filter((grant) => Boolean(grant.user))
+      .map((grant) => ({ id: grant.user!.id, username: grant.user!.username }));
+    // 该管理员自己名下的裁判员账号也列出来，方便提前分场地
+    const managed = actor?.id
+      ? await this.prisma.user.findMany({
+          where: { role: 'REFEREE', managerId: actor.id },
+          select: { id: true, username: true },
+        })
+      : [];
+    // 已经分配过但后来被取消授权的裁判也要留着，方便管理员清空。
+    const seen = new Set([...granted, ...managed].map((referee) => referee.id));
+    const assignedIds = [...new Set(rows.map((row) => row.userId))].filter((id) => !seen.has(id));
+    const extras = assignedIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: assignedIds } }, select: { id: true, username: true } })
+      : [];
+    const referees = [...granted, ...managed, ...extras]
+      .filter((referee, index, list) => list.findIndex((item) => item.id === referee.id) === index)
+      .sort((a, b) => (a.username ?? '').localeCompare(b.username ?? '', 'zh-CN'));
+    const setting = await this.prisma.tournament.findUnique({ where: { id: tournamentId }, select: { refereeScanAllCourts: true } });
+    return {
+      scanAllCourts: setting?.refereeScanAllCourts ?? true,
+      venues,
+      referees: referees.map((referee) => ({
+        ...referee,
+        venueIds: rows.filter((row) => row.userId === referee.id).map((row) => row.venueId),
+      })),
+    };
+  }
+
+  /** 管理端：切换「扫码授权即可执裁全部场地」。 */
+  async setRefereeScanAllCourts(tournamentId: string, value: boolean, actor: AuthActor) {
+    await this.prisma.tournament.update({ where: { id: tournamentId }, data: { refereeScanAllCourts: Boolean(value) } });
+    return this.getRefereeCourtAssignments(tournamentId, actor);
+  }
+
+  /** 管理端：解除某裁判对本赛事的授权（同时清掉他的场地分配）。 */
+  async revokeRefereeGrant(tournamentId: string, userId: string, actor: AuthActor) {
+    await this.prisma.$transaction(async (tx) => {
+      await tx.refereeCourtAssignment.deleteMany({ where: { userId, venue: { tournamentId } } });
+      await tx.refereeTournamentGrant.deleteMany({ where: { tournamentId, userId } });
+    });
+    return this.getRefereeCourtAssignments(tournamentId, actor);
+  }
+
+  /** 管理端：保存某裁判的场地范围（覆盖式）。 */
+  async setRefereeCourtAssignments(tournamentId: string, userId: string, venueIds: string[], actor?: AuthActor) {
+    const venue = await this.prisma.venue.findMany({
+      where: { tournamentId, id: { in: venueIds } },
+      select: { id: true },
+    });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.refereeCourtAssignment.deleteMany({ where: { userId, venue: { tournamentId } } });
+      if (venue.length) {
+        await tx.refereeCourtAssignment.createMany({
+          data: venue.map((row) => ({ venueId: row.id, userId })),
+          skipDuplicates: true,
+        });
+      }
+    });
+    return this.getRefereeCourtAssignments(tournamentId);
   }
 
   async listTournamentCourts(tournamentId: string, user: AuthUser) {
@@ -300,8 +404,9 @@ export class ScoringService {
       select: { id: true, name: true, edition: true },
     });
     if (!tournament) throw new NotFoundException('赛事不存在或已归档');
+    const scope = await this.refereeVenueScope(tournamentId, user);
     const courts = await this.prisma.venue.findMany({
-      where: { tournamentId, isActive: true },
+      where: { tournamentId, isActive: true, ...(scope ? { id: { in: [...scope] } } : {}) },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       select: {
         id: true,
@@ -313,16 +418,34 @@ export class ScoringService {
     const unscheduledCount = await this.prisma.match.count({
       where: { ...this.tournamentMatchFilter(tournamentId), venueId: null },
     });
+    // 团体赛在锁定出场名单前会被 tournamentMatchFilter 过滤掉，看不到“为什么是 0 场”。
+    // 单独统计待锁定名单的场次数，让裁判端能提示真正的原因。
+    const lineupPendingCount = await this.prisma.match.count({
+      where: {
+        AND: [
+          { teamMatchId: { not: null } },
+          { status: { not: MatchStatus.CANCELLED } },
+          { lineupLocked: false },
+          { teamMatch: { teamCompetition: { tournamentId, tournament: { isArchived: false } } } },
+        ],
+      },
+    });
     return {
       tournament,
+      restricted: Boolean(scope),
       courts: courts.sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
         .map((court, index) => ({ id: court.id, name: court.name, courtNumber: index + 1, matchCount: court._count.matches })),
       unscheduledCount,
+      lineupPendingCount,
     };
   }
 
   private async requireTournamentCourt(tournamentId: string, venueId: string, user: AuthUser) {
     await this.requireTournamentAuthorization(tournamentId, user);
+    const scope = await this.refereeVenueScope(tournamentId, user);
+    if (scope && !scope.has(venueId)) {
+      throw new ForbiddenException('该场地未分配给你，请联系管理员调整裁判场地分配');
+    }
     const court = await this.prisma.venue.findFirst({
       where: { id: venueId, tournamentId, isActive: true, tournament: { isArchived: false } },
       select: { id: true, name: true },
@@ -333,8 +456,129 @@ export class ScoringService {
 
   async listCourtMatches(tournamentId: string, venueId: string, user: AuthUser) {
     const court = await this.requireTournamentCourt(tournamentId, venueId, user);
-    const matches = await this.listMatchSummaries({ ...this.tournamentMatchFilter(tournamentId), venueId });
-    return { court, matches };
+    const where = { ...this.tournamentMatchFilter(tournamentId), venueId };
+    // 团体赛按“对阵”聚合成一张卡：裁判先看到团体名称，点进去再看所有子项。
+    const [matches, teamRows] = await Promise.all([
+      this.listMatchSummaries({ ...where, teamMatchId: null }),
+      this.prisma.match.findMany({
+        where: { ...where, teamMatchId: { not: null } },
+        include: {
+          teamCompetitionItem: { select: { id: true, eventType: true, sortOrder: true } },
+          referee: { select: { id: true, username: true } },
+          games: { select: { side1Score: true, side2Score: true, winnerSide: true } },
+          teamMatch: {
+            include: {
+              team1: { select: { id: true, name: true } },
+              team2: { select: { id: true, name: true } },
+              teamCompetition: { select: { format: true } },
+            },
+          },
+        },
+        orderBy: [{ scheduledAt: 'asc' }, { matchNo: 'asc' }],
+      }),
+    ]);
+    return { court, matches, encounters: this.buildEncounterCards(teamRows) };
+  }
+
+  /** 把同一对阵的子项场次聚合成裁判端的一张小卡。 */
+  private buildEncounterCards(rows: any[]) {
+    const groups = new Map<string, any[]>();
+    for (const row of rows) {
+      if (!row.teamMatchId) continue;
+      const list = groups.get(row.teamMatchId) ?? [];
+      list.push(row);
+      groups.set(row.teamMatchId, list);
+    }
+    return [...groups.entries()].map(([teamMatchId, list]) => {
+      const first = list[0];
+      const items = list
+        .slice()
+        .sort((a, b) => (a.teamCompetitionItem?.sortOrder ?? 0) - (b.teamCompetitionItem?.sortOrder ?? 0))
+        .map((row) => {
+          const played = row.games.find((game: any) => game.winnerSide);
+          return {
+            matchId: row.id,
+            eventType: row.teamCompetitionItem?.eventType ?? null,
+            eventTypeLabel: row.teamCompetitionItem ? EVENT_TYPE_LABELS[row.teamCompetitionItem.eventType] ?? '团体项目' : '团体项目',
+            sortOrder: row.teamCompetitionItem?.sortOrder ?? 0,
+            status: row.status,
+            lineupLocked: row.lineupLocked,
+            lineupPending: !row.lineupLocked,
+            scheduledAt: row.scheduledAt,
+            referee: row.referee,
+            score: played ? `${played.side1Score} : ${played.side2Score}` : row.status === 'LIVE' && row.games.length
+              ? `${row.games[row.games.length - 1].side1Score} : ${row.games[row.games.length - 1].side2Score}`
+              : null,
+          };
+        });
+      const statusRank = { LIVE: 0, PENDING: 1, COMPLETED: 2, CANCELLED: 3 } as Record<string, number>;
+      const status = items.map((item) => item.status).sort((a, b) => (statusRank[a] ?? 9) - (statusRank[b] ?? 9))[0] ?? 'PENDING';
+      return {
+        teamMatchId,
+        round: first.round,
+        roundNo: first.roundNo,
+        matchNo: first.matchNo,
+        team1: first.teamMatch?.team1 ?? null,
+        team2: first.teamMatch?.team2 ?? null,
+        chase: first.teamMatch?.teamCompetition?.format === 'CHASE',
+        status,
+        lineupPending: items.some((item) => item.lineupPending),
+        scheduledAt: items.map((item) => item.scheduledAt).filter(Boolean).sort()[0] ?? null,
+        referee: items.map((item) => item.referee).find(Boolean) ?? null,
+        items,
+      };
+    });
+  }
+
+  /** 裁判端单个团体对阵详情：所有子项 + 双方队伍。 */
+  async getRefereeEncounter(teamMatchId: string, user: AuthUser) {
+    const encounter = await this.prisma.teamMatch.findUnique({
+      where: { id: teamMatchId },
+      include: {
+        team1: { select: { id: true, name: true } },
+        team2: { select: { id: true, name: true } },
+        teamCompetition: { select: { format: true, tournamentId: true } },
+        matches: {
+          include: {
+            teamCompetitionItem: { select: { id: true, eventType: true, sortOrder: true } },
+            referee: { select: { id: true, username: true } },
+            games: { select: { side1Score: true, side2Score: true, winnerSide: true } },
+          },
+          orderBy: { matchNo: 'asc' },
+        },
+      },
+    });
+    if (!encounter) throw new NotFoundException('团体对阵不存在');
+    await this.requireTournamentAuthorization(encounter.teamCompetition.tournamentId, user);
+    const items = encounter.matches.map((row, index) => {
+      const played = row.games.find((game) => game.winnerSide);
+      return {
+        matchId: row.id,
+        eventType: row.teamCompetitionItem?.eventType ?? null,
+        eventTypeLabel: row.teamCompetitionItem ? EVENT_TYPE_LABELS[row.teamCompetitionItem.eventType] ?? '团体项目' : '团体项目',
+        sortOrder: index + 1,
+        status: row.status,
+        lineupLocked: row.lineupLocked,
+        lineupPending: !row.lineupLocked,
+        scheduledAt: row.scheduledAt,
+        referee: row.referee,
+        score: played ? `${played.side1Score} : ${played.side2Score}` : null,
+      };
+    });
+    return {
+      teamMatchId: encounter.id,
+      tournamentId: encounter.teamCompetition.tournamentId,
+      venueId: encounter.matches.find((row) => row.venueId)?.venueId ?? null,
+      round: encounter.round,
+      roundNo: encounter.roundNo,
+      matchNo: encounter.matchNo,
+      team1: encounter.team1,
+      team2: encounter.team2,
+      chase: encounter.teamCompetition.format === 'CHASE',
+      status: encounter.status,
+      lineupPending: items.some((item) => item.lineupPending),
+      items,
+    };
   }
 
   async claimCourtMatch(tournamentId: string, venueId: string, matchId: string, user: AuthUser) {
@@ -347,7 +591,27 @@ export class ScoringService {
     };
     const match = await this.prisma.match.findFirst({ where: scope });
     if (!match) throw new NotFoundException('该场地没有此比赛，请刷新场次');
-    if (match.refereeId === user.id) return { id: match.id };
+    if (match.teamMatchId && !match.lineupLocked) {
+      throw new ConflictException('双方出场名单尚未填齐并锁定，暂不能执裁');
+    }
+    const now = new Date();
+    const unfinishedStatuses: MatchStatus[] = [MatchStatus.PENDING, MatchStatus.LIVE];
+    const unfinished = unfinishedStatuses.includes(match.status);
+    if (match.refereeId && unfinished && match.refereeClaimExpiresAt && match.refereeClaimExpiresAt <= now) {
+      throw new ConflictException('本场执裁已超时，请刷新场次后重新接手');
+    }
+    const expiresAt = new Date(now.getTime() + REFEREE_CLAIM_DURATION_MS);
+    if (match.refereeId === user.id) {
+      if (unfinished && !match.refereeClaimExpiresAt) {
+        // 裁判实际进入场次时才启动预指派场次的计时。
+        const result = await this.prisma.match.updateMany({
+          where: { ...scope, refereeId: user.id, refereeClaimExpiresAt: null, status: { in: unfinishedStatuses } },
+          data: { refereeClaimExpiresAt: expiresAt },
+        });
+        if (result.count !== 1) throw new ConflictException('比赛安排已变化或已被接手，请刷新场次');
+      }
+      return { id: match.id };
+    }
     if (match.refereeId) throw new ConflictException('该比赛已由其他裁判执裁，请选择其他比赛');
     if (match.status !== MatchStatus.PENDING) throw new ConflictException('只能接手尚未开始的比赛');
     if (!match.side1Id || !match.side2Id) throw new BadRequestException('对阵尚未确定，暂不能执裁');
@@ -361,7 +625,7 @@ export class ScoringService {
         side1Id: { not: null },
         side2Id: { not: null },
       },
-      data: { refereeId: user.id },
+      data: { refereeId: user.id, refereeClaimExpiresAt: expiresAt },
     });
     if (result.count !== 1) throw new ConflictException('比赛安排已变化或已被接手，请刷新场次');
     return { id: matchId };
@@ -377,6 +641,8 @@ export class ScoringService {
         teamMatch: {
           include: {
             teamCompetition: { include: { tournament: true } },
+            team1: { select: { id: true, name: true } },
+            team2: { select: { id: true, name: true } },
           },
         },
         venue: true,
@@ -488,7 +754,7 @@ export class ScoringService {
       && !warmup
       && pauseEvents.some((event) => event.note?.startsWith(`${WARMUP_NOTE_PREFIX}START`));
 
-    return {
+    const baseState: any = {
       id: match.id,
       status: match.status,
       winnerSide: match.winnerSide,
@@ -517,6 +783,22 @@ export class ScoringService {
           : null,
       },
       referee: match.referee,
+      refereeClaimExpiresAt: match.refereeClaimExpiresAt,
+      /** 赛事审核状态：未通过超级管理员审核时前端提示并禁止记分。 */
+      tournamentApprovalStatus: tournament
+        ? (await this.prisma.tournament.findUnique({ where: { id: tournament.id }, select: { approvalStatus: true } }))?.approvalStatus ?? null
+        : null,
+      // 追分赛：局是 11 分一段，累计到 55；裁判端顶部要显示累计分。
+      teamCompetitionFormat: match.teamMatch?.teamCompetition.format ?? null,
+      teamMatchId: match.teamMatchId ?? null,
+      chaseTarget: this.chaseTargetOf(match.teamMatch?.teamCompetition),
+      // 团体赛的「累计分」是这个对阵里所有棒分数的总和；单项赛就是本场。
+      cumulative: match.teamMatchId
+        ? await this.cumulativeForEncounter(match.teamMatchId)
+        : {
+            side1: match.games.reduce((sum, game) => sum + (game.side1Score ?? 0), 0),
+            side2: match.games.reduce((sum, game) => sum + (game.side2Score ?? 0), 0),
+          },
       venue: match.venue ? { id: match.venue.id, name: match.venue.name } : null,
       scheduledAt: match.scheduledAt,
       durationMinutes: match.durationMinutes,
@@ -550,6 +832,84 @@ export class ScoringService {
       // 裁判端用它校准手机时钟，暂停和练球倒计时都按服务器时间算。
       serverNow: new Date(),
     };
+    return this.withChaseView(baseState, matchId);
+  }
+
+  /**
+   * 追分赛团体：复用单项赛记分页，把比分/大比分换成「五棒累计到 55、三局两胜」。
+   */
+  private async withChaseView(state: any, matchId: string) {
+    const carrier = await this.prisma.match.findUnique({ where: { id: matchId }, select: { teamMatchId: true } });
+    const teamMatchId = carrier?.teamMatchId;
+    if (!teamMatchId) return state;
+    const tm = await this.prisma.teamMatch.findUnique({
+      where: { id: teamMatchId },
+      include: {
+        team1: true,
+        team2: true,
+        teamCompetition: { select: { format: true, chaseConfig: true, items: { orderBy: { sortOrder: 'asc' } } } },
+        chaseGames: { include: { segments: { orderBy: { idx: 'asc' } } }, orderBy: { gameNo: 'asc' } },
+        lineups: { include: { player1: true, player2: true } },
+      },
+    });
+    if (!tm || tm.teamCompetition.format !== 'CHASE') return state;
+    const games = tm.chaseGames.map((game: any) => ({
+      id: game.id,
+      gameNo: game.gameNo,
+      side1Score: game.side1Score,
+      side2Score: game.side2Score,
+      winnerSide: game.winnerTeamId ? (game.winnerTeamId === tm.team1Id ? 1 : 2) : null,
+      completedAt: game.finishedAt ?? null,
+    }));
+    const last: any = tm.chaseGames[tm.chaseGames.length - 1];
+    const segmentIndex = last ? last.segmentIndex : 0;
+    const itemId = tm.teamCompetition.items[segmentIndex]?.id ?? null;
+    const sideViewOf = (teamId: string | null) => {
+      if (!teamId) return null;
+      const team = teamId === tm.team1Id ? tm.team1 : tm.team2;
+      const row = tm.lineups.find((lineup: any) => lineup.teamId === teamId && lineup.teamCompetitionItemId === itemId);
+      const players = [row?.player1, row?.player2]
+        .filter(Boolean)
+        .map((player: any) => ({ id: player.id, name: player.name, affiliation: player.affiliation, gender: player.gender }));
+      return {
+        name: players.map((player: any) => player.name).join(' / ') || (team as any)?.name || '待定',
+        affiliation: (team as any)?.affiliation ?? '',
+        teamName: (team as any)?.name ?? null,
+        players,
+      };
+    };
+    const servingSide = last?.servingSide ?? null;
+    return {
+      ...state,
+      status: tm.status,
+      winnerSide: tm.winnerTeamId ? (tm.winnerTeamId === tm.team1Id ? 1 : 2) : null,
+      side1Games: tm.team1Wins,
+      side2Games: tm.team2Wins,
+      games,
+      currentGame: last ?? null,
+      side1: sideViewOf(tm.team1Id),
+      side2: sideViewOf(tm.team2Id),
+      servingState: last
+        ? {
+            gameNo: last.gameNo,
+            servingSide: servingSide ?? 1,
+            serverPlayerIndex: 0,
+            serverCourtSide: 'right',
+            receivingSide: servingSide === 2 ? 1 : 2,
+            receiverPlayerIndex: 0,
+            // 追分赛的发球方由累计分领先方决定，不需要裁判再核对系统默认值。
+            source: 'referee',
+          }
+        : null,
+      teamCompetitionFormat: 'CHASE',
+      teamMatchId,
+      chaseTarget: this.chaseTargetOf(tm.teamCompetition as any),
+      cumulative: {
+        side1: tm.chaseGames.reduce((sum: number, g: any) => sum + g.side1Score, 0),
+        side2: tm.chaseGames.reduce((sum: number, g: any) => sum + g.side2Score, 0),
+      },
+      startedAt: (tm.chaseGames[0] as any)?.startedAt ?? state.startedAt,
+    };
   }
 
   /**
@@ -565,8 +925,161 @@ export class ScoringService {
     );
   }
 
+  /** 裁判接手一个场次（不依赖场地参数，供对阵页直接进入记分）。 */
+  async claimMatchForReferee(matchId: string, user: AuthUser) {
+    await this.assertMatchTournamentApproved(matchId);
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      select: {
+        id: true,
+        refereeId: true,
+        event: { select: { tournamentId: true } },
+        teamMatch: { select: { teamCompetition: { select: { tournamentId: true } } } },
+      },
+    });
+    if (!match) throw new NotFoundException('场次不存在');
+    const tournamentId = match.event?.tournamentId ?? match.teamMatch?.teamCompetition.tournamentId;
+    if (!tournamentId) throw new ForbiddenException('该场次未关联赛事');
+    await this.requireTournamentAuthorization(tournamentId, user);
+    if (match.refereeId && match.refereeId !== user.id) {
+      throw new ConflictException('本场已有裁判执裁');
+    }
+    await this.prisma.match.update({
+      where: { id: matchId },
+      data: { refereeId: user.id, refereeClaimExpiresAt: new Date(Date.now() + 3 * 60 * 60 * 1000) },
+    });
+    return this.getMatchState(matchId, user);
+  }
+
+  /** 裁判端：某个对阵的可填报信息（两队成员 + 各项目现有名单）。 */
+  async getRefereeRoster(teamMatchId: string, user: AuthUser) {
+    const tm = await this.prisma.teamMatch.findUnique({
+      where: { id: teamMatchId },
+      include: {
+        team1: { include: { members: { include: { player: true } } } },
+        team2: { include: { members: { include: { player: true } } } },
+        teamCompetition: {
+          select: {
+            tournamentId: true,
+            format: true,
+            maxPlayerAppearances: true,
+            items: { orderBy: { sortOrder: 'asc' } },
+          },
+        },
+        matches: {
+          include: { teamCompetitionItem: { select: { id: true, eventType: true, sortOrder: true } } },
+          orderBy: { matchNo: 'asc' },
+        },
+        lineups: { include: { player1: true, player2: true } },
+      },
+    });
+    if (!tm) throw new NotFoundException('团体对阵不存在');
+    await this.requireTournamentAuthorization(tm.teamCompetition.tournamentId, user);
+    const teamView = (team: any) => team && {
+      id: team.id,
+      name: team.name,
+      members: team.members
+        .map((member: any) => ({
+          id: member.player.id,
+          name: member.player.name,
+          gender: member.player.gender,
+          affiliation: member.player.affiliation,
+        }))
+        .sort((a: any, b: any) => a.name.localeCompare(b.name, 'zh-CN')),
+    };
+    return {
+      teamMatchId: tm.id,
+      tournamentId: tm.teamCompetition.tournamentId,
+      format: tm.teamCompetition.format,
+      maxPlayerAppearances: tm.teamCompetition.maxPlayerAppearances,
+      status: tm.status,
+      team1: teamView(tm.team1),
+      team2: teamView(tm.team2),
+      items: tm.matches.map((row, index) => {
+        const side = (teamId: string | null) => {
+          if (!teamId) return null;
+          const lineup = tm.lineups.find((item) => item.teamId === teamId && item.teamCompetitionItemId === row.teamCompetitionItemId);
+          if (!lineup) return null;
+          return {
+            player1Id: lineup.player1Id,
+            player2Id: lineup.player2Id,
+            player1Name: lineup.player1?.name ?? null,
+            player2Name: lineup.player2?.name ?? null,
+          };
+        };
+        return {
+          itemId: row.teamCompetitionItemId,
+          matchId: row.id,
+          sortOrder: index + 1,
+          eventType: row.teamCompetitionItem?.eventType ?? null,
+          eventTypeLabel: row.teamCompetitionItem ? EVENT_TYPE_LABELS[row.teamCompetitionItem.eventType] ?? '团体项目' : '团体项目',
+          status: row.status,
+          lineupLocked: row.lineupLocked,
+          startedAt: row.startedAt,
+          team1: side(tm.team1Id),
+          team2: side(tm.team2Id),
+        };
+      }),
+    };
+  }
+
+  /** 裁判端填报某一项名单；只能选该队成员，保存即锁定。 */
+  async saveRefereeLineup(
+    teamMatchId: string,
+    itemId: string,
+    dto: { team1Player1Id: string; team1Player2Id?: string | null; team2Player1Id: string; team2Player2Id?: string | null },
+    user: AuthUser,
+  ) {
+    const tm = await this.prisma.teamMatch.findUnique({
+      where: { id: teamMatchId },
+      select: { teamCompetition: { select: { tournamentId: true } } },
+    });
+    if (!tm) throw new NotFoundException('团体对阵不存在');
+    await this.requireTournamentAuthorization(tm.teamCompetition.tournamentId, user);
+    await this.teamCompetitionsService.saveRefereeItemLineup(teamMatchId, itemId, dto, (user as any).username ?? null);
+    return this.getRefereeRoster(teamMatchId, user);
+  }
+
+  /** 赛事未通过超级管理员审核时，禁止记分（配置、编排、名单不受影响）。 */
+  private async assertTournamentApproved(tournamentId?: string | null) {
+    if (!tournamentId) throw new ForbiddenException('该场次未关联赛事');
+    const tournament = await this.prisma.tournament.findUnique({
+      where: { id: tournamentId },
+      select: { approvalStatus: true },
+    });
+    if (!tournament) throw new NotFoundException('赛事不存在');
+    if (tournament.approvalStatus !== 'APPROVED') {
+      throw new ForbiddenException('赛事尚未通过超级管理员审核，暂不能记分');
+    }
+  }
+
+  /** 按场次反查所属赛事并校验审核状态。 */
+  private async assertMatchTournamentApproved(matchId: string) {
+    const row = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      select: { event: { select: { tournamentId: true } }, teamMatch: { select: { teamCompetition: { select: { tournamentId: true } } } } },
+    });
+    await this.assertTournamentApproved(row?.event?.tournamentId ?? row?.teamMatch?.teamCompetition?.tournamentId);
+  }
+
+  /** 追分赛团体：把载体的子项场次映射回 TeamMatch。 */
+  private async chaseRefOf(matchId: string) {
+    const row = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      select: { teamMatchId: true, teamMatch: { select: { teamCompetition: { select: { format: true } } } } },
+    });
+    if (!row?.teamMatchId || row.teamMatch?.teamCompetition.format !== 'CHASE') return null;
+    return { teamMatchId: row.teamMatchId };
+  }
+
   async startMatch(matchId: string, user: AuthUser, options: StartMatchOptions) {
+    await this.assertMatchTournamentApproved(matchId);
     await this.ensureMatchAccess(matchId, user);
+    const chaseRef = await this.chaseRefOf(matchId);
+    if (chaseRef) {
+      await this.teamChase!.startByMatch(chaseRef.teamMatchId, 1);
+      return this.getMatchState(matchId, user);
+    }
     const match = await this.ensurePlayableMatch(matchId);
     if (match.status === MatchStatus.COMPLETED || match.status === MatchStatus.CANCELLED) {
       throw new BadRequestException('已结束的场次不能重新开始');
@@ -605,7 +1118,7 @@ export class ScoringService {
     );
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { starting: true, expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { starting: true, expectedUpdatedAt: match.updatedAt });
       await tx.game.upsert({
         where: { matchId_gameNo: { matchId, gameNo: 1 } },
         update: { server: options.servingSide },
@@ -670,7 +1183,7 @@ export class ScoringService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const games = await tx.game.findMany({ where: { matchId }, orderBy: { gameNo: 'asc' } });
       const currentGame = games.find((game) => !game.winnerSide) ?? games.at(-1);
       if (!currentGame || currentGame.gameNo !== options.gameNo) {
@@ -784,7 +1297,7 @@ export class ScoringService {
     );
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const activePoints = await tx.matchEvent.count({
         where: { matchId, type: MatchEventType.POINT, undoneAt: null },
       });
@@ -863,7 +1376,13 @@ export class ScoringService {
   }
 
   async addPoint(matchId: string, side: 1 | 2, user: AuthUser) {
+    await this.assertMatchTournamentApproved(matchId);
     await this.ensureMatchAccess(matchId, user);
+    const chaseRef = await this.chaseRefOf(matchId);
+    if (chaseRef) {
+      await this.teamChase!.pointByMatch(chaseRef.teamMatchId, side);
+      return this.getMatchState(matchId, user);
+    }
     const match = await this.ensurePlayableMatch(matchId);
     if (match.status === MatchStatus.COMPLETED || match.status === MatchStatus.CANCELLED) {
       throw new BadRequestException('场次已结束，不能继续记分');
@@ -879,7 +1398,7 @@ export class ScoringService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const currentGame = await this.ensureCurrentGame(tx, matchId);
       const [gamesBeforePoint, servingEventsBeforePoint] = await Promise.all([
         tx.game.findMany({ where: { matchId }, orderBy: { gameNo: 'asc' } }),
@@ -1022,12 +1541,9 @@ export class ScoringService {
       return this.getMatchState(matchId, user);
     }
 
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.TIMEOUT,
-        note: this.encodeMatchPauseNote('START', reason),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.TIMEOUT,
+      note: this.encodeMatchPauseNote('START', reason),
     });
     return this.getMatchState(matchId, user);
   }
@@ -1042,12 +1558,9 @@ export class ScoringService {
       return this.getMatchState(matchId, user);
     }
 
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.TIMEOUT,
-        note: this.encodeMatchPauseNote('END'),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.TIMEOUT,
+      note: this.encodeMatchPauseNote('END'),
     });
     return this.getMatchState(matchId, user);
   }
@@ -1060,12 +1573,9 @@ export class ScoringService {
       throw new BadRequestException('比赛已开始，不能再开始练球');
     }
 
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.TIMEOUT,
-        note: this.encodeWarmupNote('START', seconds),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.TIMEOUT,
+      note: this.encodeWarmupNote('START', seconds),
     });
     return this.getMatchState(matchId, user);
   }
@@ -1085,12 +1595,9 @@ export class ScoringService {
       return this.getMatchState(matchId, user);
     }
 
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.TIMEOUT,
-        note: this.encodeWarmupNote('END'),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.TIMEOUT,
+      note: this.encodeWarmupNote('END'),
     });
     return this.getMatchState(matchId, user);
   }
@@ -1103,7 +1610,7 @@ export class ScoringService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const games = await tx.game.findMany({ where: { matchId }, orderBy: { gameNo: 'asc' } });
       const servingEvents = await tx.matchEvent.findMany({
         where: {
@@ -1153,7 +1660,7 @@ export class ScoringService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const games = await tx.game.findMany({ where: { matchId }, orderBy: { gameNo: 'asc' } });
       const currentGame = games.find((game) => !game.winnerSide) ?? games.at(-1);
       if (!currentGame) throw new BadRequestException('暂无比赛局');
@@ -1177,6 +1684,10 @@ export class ScoringService {
    * 否则拒绝，避免界面状态落后时把对方的分减掉。
    */
   async undoLastPoint(matchId: string, user: AuthUser, side?: 1 | 2) {
+    await this.assertMatchTournamentApproved(matchId);
+    if (await this.chaseRefOf(matchId)) {
+      throw new BadRequestException('追分赛按累计分记分，暂不支持撤销');
+    }
     await this.ensureMatchAccess(matchId, user);
     const match = await this.ensurePlayableMatch(matchId);
     if (match.status === MatchStatus.COMPLETED || match.status === MatchStatus.CANCELLED) {
@@ -1187,7 +1698,7 @@ export class ScoringService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       const lastPoint = await tx.matchEvent.findFirst({
         where: { matchId, type: MatchEventType.POINT, undoneAt: null },
         orderBy: { createdAt: 'desc' },
@@ -1309,13 +1820,14 @@ export class ScoringService {
     const signing = await this.prepareScoreSheetSigning(match, user, signatures, winner);
 
     await this.withScoreSheetCleanup(signing, () => this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { expectedUpdatedAt: match.updatedAt });
       await tx.match.update({
         where: { id: matchId },
         data: {
           status: MatchStatus.COMPLETED,
           winnerSide: winner,
           finishedAt: new Date(),
+          refereeClaimExpiresAt: null,
         },
       });
       const secondStageSynced = await this.syncSecondStageFormalMatchResult(tx, match, winner);
@@ -1364,6 +1876,7 @@ export class ScoringService {
           status: MatchStatus.COMPLETED,
           winnerSide: winner,
           finishedAt: new Date(),
+          refereeClaimExpiresAt: null,
         },
       });
       const secondStageSynced = await this.syncSecondStageFormalMatchResult(tx, match, winner);
@@ -1417,6 +1930,7 @@ export class ScoringService {
           status: nextStatus,
           winnerSide: null,
           finishedAt: null,
+          refereeClaimExpiresAt: null,
         },
       });
       // 已签字的电子比分单不再代表本场结果：标为作废，记录保留。
@@ -1538,9 +2052,7 @@ export class ScoringService {
       throw new BadRequestException('请选择该裁判操作对应的选手');
     }
 
-    await this.prisma.matchEvent.create({
-      data: { matchId, type, side, note },
-    });
+    await this.createRefereeEvent(matchId, user, { type, side, note });
     return this.getMatchState(matchId, user);
   }
 
@@ -1563,13 +2075,10 @@ export class ScoringService {
     const cleanFaultType = faultType.trim();
     if (!cleanFaultType) throw new BadRequestException('请选择违例类型');
     const opponentSide: 1 | 2 = faultedSide === 1 ? 2 : 1;
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.WARNING,
-        side: faultedSide,
-        note: this.encodeFaultNote(cleanFaultType, playerIndex),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.WARNING,
+      side: faultedSide,
+      note: this.encodeFaultNote(cleanFaultType, playerIndex),
     });
     return this.addPoint(matchId, opponentSide, user);
   }
@@ -1595,13 +2104,10 @@ export class ScoringService {
       // 黑牌直接判对方胜：赛事要求签字时先校验签字，签字不合格就不记这张黑牌。
       const signing = await this.prepareScoreSheetSigning(match, user, signatures, penalizedSide === 1 ? 2 : 1);
       try {
-        await this.prisma.matchEvent.create({
-          data: {
-            matchId,
-            type: MatchEventType.YELLOW_CARD,
-            side: penalizedSide,
-            note: this.encodeCardNote(cardType, playerIndex, cleanReason),
-          },
+        await this.createRefereeEvent(matchId, user, {
+          type: MatchEventType.YELLOW_CARD,
+          side: penalizedSide,
+          note: this.encodeCardNote(cardType, playerIndex, cleanReason),
         });
         // 黑牌 → 对手因弃权获胜。给原因加前缀，公开对阵图 / 大屏才能显示
         // 「黑牌取消资格」而不是笼统的「弃权」（BWF 规则对两者有区分）。
@@ -1620,13 +2126,10 @@ export class ScoringService {
       }
     }
 
-    await this.prisma.matchEvent.create({
-      data: {
-        matchId,
-        type: MatchEventType.YELLOW_CARD,
-        side: penalizedSide,
-        note: this.encodeCardNote(cardType, playerIndex, cleanReason),
-      },
+    await this.createRefereeEvent(matchId, user, {
+      type: MatchEventType.YELLOW_CARD,
+      side: penalizedSide,
+      note: this.encodeCardNote(cardType, playerIndex, cleanReason),
     });
 
     if (cardType === 'red') {
@@ -1670,7 +2173,7 @@ export class ScoringService {
       : await this.prepareScoreSheetSigning(match, user, signatures, winnerSide);
 
     await this.withScoreSheetCleanup(signing, () => this.prisma.$transaction(async (tx) => {
-      await this.applyForfeit(tx, match, forfeitedSide, note, match.updatedAt);
+      await this.applyForfeit(tx, match, forfeitedSide, note, user, match.updatedAt);
       if (signing) await this.recordScoreSheet(tx, match, signing, user, this.scoreSheetEndType(note), meta);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
 
@@ -1689,11 +2192,12 @@ export class ScoringService {
     match: PlayableMatch,
     forfeitedSide: 1 | 2,
     note: string,
+    user: AuthUser,
     expectedUpdatedAt?: Date,
   ) {
     const matchId = match.id;
     const winnerSide: 1 | 2 = forfeitedSide === 1 ? 2 : 1;
-    await this.teamCompetitionsService.prepareScoring(tx, matchId, { forfeiting: true, expectedUpdatedAt });
+    await this.prepareRefereeMutation(tx, matchId, user, { forfeiting: true, expectedUpdatedAt });
     const existingGames = await tx.game.findMany({
       where: { matchId },
       orderBy: { gameNo: 'asc' },
@@ -1732,6 +2236,7 @@ export class ScoringService {
         status: MatchStatus.COMPLETED,
         winnerSide,
         forfeitedSide,
+        refereeClaimExpiresAt: null,
         forfeitReason: note,
         finishedAt: new Date(),
       },
@@ -1789,7 +2294,7 @@ export class ScoringService {
         if (current.status === MatchStatus.COMPLETED || current.status === MatchStatus.CANCELLED) break;
         const match = await tx.match.findUniqueOrThrow({ where: { id: child.id }, include: PLAYABLE_MATCH_INCLUDE });
         if (match.status === MatchStatus.COMPLETED || match.status === MatchStatus.CANCELLED) continue;
-        await this.applyForfeit(tx, match, forfeitedSide, note);
+        await this.applyForfeit(tx, match, forfeitedSide, note, user);
         forfeitedMatchIds.push(match.id);
       }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
@@ -1829,7 +2334,7 @@ export class ScoringService {
     const signing = await this.prepareScoreSheetSigning(match, user, signatures, null);
 
     await this.withScoreSheetCleanup(signing, () => this.prisma.$transaction(async (tx) => {
-      await this.teamCompetitionsService.prepareScoring(tx, matchId, { forfeiting: true, expectedUpdatedAt: match.updatedAt });
+      await this.prepareRefereeMutation(tx, matchId, user, { forfeiting: true, expectedUpdatedAt: match.updatedAt });
       // 本场作废。forfeitedSide = 0 是哨兵值，表示双方都弃权。
       await tx.match.update({
         where: { id: matchId },
@@ -1837,6 +2342,7 @@ export class ScoringService {
           status: MatchStatus.CANCELLED,
           winnerSide: null,
           forfeitedSide: 0,
+          refereeClaimExpiresAt: null,
           forfeitReason: reason?.trim() || '双方均未到场,本场作废',
           finishedAt: new Date(),
         },
@@ -1880,7 +2386,7 @@ export class ScoringService {
     }
     const match = await this.prisma.match.update({
       where: { id: matchId },
-      data: { refereeId },
+      data: { refereeId, refereeClaimExpiresAt: null },
       select: { id: true },
     });
     return this.getMatchState(match.id);
@@ -2026,6 +2532,7 @@ export class ScoringService {
         data: {
           status: nextStatus,
           winnerSide,
+          ...(nextStatus === MatchStatus.COMPLETED ? { refereeClaimExpiresAt: null } : {}),
           startedAt: hasScore ? match.startedAt ?? now : match.startedAt,
           finishedAt: nextStatus === MatchStatus.COMPLETED ? match.finishedAt ?? now : null,
         },
@@ -2232,25 +2739,71 @@ export class ScoringService {
     });
   }
 
+  private async assertCurrentReferee(tx: Prisma.TransactionClient, matchId: string, user: AuthUser) {
+    if (hasPermission(user, 'SCORING')) return;
+    const [match] = await tx.$queryRaw<Array<{ refereeId: string | null; refereeClaimExpiresAt: Date | null }>>`
+      SELECT refereeId, refereeClaimExpiresAt FROM \`Match\` WHERE id = ${matchId} FOR UPDATE
+    `;
+    if (match?.refereeId !== user.id) {
+      throw new ForbiddenException('执裁账号已变化，请返回场地列表');
+    }
+    if (match.refereeClaimExpiresAt && match.refereeClaimExpiresAt <= new Date()) {
+      throw new ForbiddenException('本场执裁已超时，请返回场地列表重新接手');
+    }
+  }
+
+  private async prepareRefereeMutation(
+    tx: Prisma.TransactionClient,
+    matchId: string,
+    user: AuthUser,
+    options: Parameters<TeamCompetitionsService['prepareScoring']>[2],
+  ) {
+    await this.teamCompetitionsService.prepareScoring(tx, matchId, options);
+    await this.assertCurrentReferee(tx, matchId, user);
+  }
+
+  private async createRefereeEvent(matchId: string, user: AuthUser, event: RefereeEvent) {
+    if (hasPermission(user, 'SCORING')) {
+      return this.prisma.matchEvent.create({ data: { matchId, ...event } });
+    }
+    return this.prisma.$transaction(async tx => {
+      await this.assertCurrentReferee(tx, matchId, user);
+      return tx.matchEvent.create({ data: { matchId, ...event } });
+    });
+  }
+
   private async ensureMatchAccess(matchId: string, user: AuthUser) {
     const match = await this.prisma.match.findUnique({
       where: { id: matchId },
       include: {
         event: { select: { tournamentId: true } },
-        teamMatch: { select: { teamCompetition: { select: { tournamentId: true } } } },
+        teamMatch: { select: { teamCompetition: { select: { tournamentId: true, format: true } } } },
       },
     });
     if (!match) throw new NotFoundException('场次不存在');
     if (!hasPermission(user, 'SCORING')) {
-      if (match.teamMatchId && (!match.lineupLocked || !match.side1Id || !match.side2Id)) {
+      const isChase = (match.teamMatch as any)?.teamCompetition?.format === 'CHASE';
+      if (!isChase && match.teamMatchId && (!match.lineupLocked || !match.side1Id || !match.side2Id)) {
         throw new NotFoundException('双方出场名单尚未填齐并锁定，比赛暂不对裁判开放');
       }
       const tournamentId = match.event?.tournamentId ?? match.teamMatch?.teamCompetition.tournamentId;
       if (!tournamentId) throw new ForbiddenException('该场次未关联赛事');
       await this.requireTournamentAuthorization(tournamentId, user);
     }
+    // 赛事还没通过审核时允许查看（页面会提示待审核），记分动作另行拦截。
+    if (!hasPermission(user, 'SCORING')) {
+      const scopeTournamentId = match.event?.tournamentId ?? match.teamMatch?.teamCompetition.tournamentId;
+      const pendingTournament = scopeTournamentId
+        ? (await this.prisma.tournament.findUnique({ where: { id: scopeTournamentId }, select: { approvalStatus: true } }))?.approvalStatus !== 'APPROVED'
+        : false;
+      if (pendingTournament) return;
+    }
     if (!hasPermission(user, 'SCORING') && match.refereeId !== user.id) {
       throw new ForbiddenException('无权操作未分配给你的场次');
+    }
+    if (!hasPermission(user, 'SCORING') && match.refereeClaimExpiresAt && match.refereeClaimExpiresAt <= new Date()
+      && (match.status === MatchStatus.PENDING || match.status === MatchStatus.LIVE)) {
+      throw new ForbiddenException('本场执裁已超时，请返回场地列表重新接手');
     }
   }
 
@@ -3130,7 +3683,7 @@ export class ScoringService {
     await this.secondStageProgress.progress(tx, {
       secondStageId: stage.id,
       eventId: match.eventId,
-      rankingMode: stage.rankingMode,
+      rankingLimit: secondStageRankingLimit(stage),
     });
     await tx.secondStage.update({
       where: { id: stage.id },
@@ -3288,7 +3841,7 @@ export class ScoringService {
    * 生效顺序：具体阶段（半决赛/季军赛/决赛）→ 四强 → 八强/默认。
    * BEFORE_TOP4 是旧两段配置的兼容键。
    */
-  private resolveMatchScoring(match: MatchScoringInput): MatchScoringConfig {
+  resolveMatchScoring(match: MatchScoringInput): MatchScoringConfig {
     const rulesSource = match.event ?? match.teamMatch?.teamCompetition;
     const base: MatchScoringConfig = {
       scoringRule: rulesSource?.scoringRule ?? ScoringRule.TWENTYONE_BO3,
@@ -3331,6 +3884,10 @@ export class ScoringService {
     roundNo?: number | null;
     matchNo?: number | null;
   }) {
+    // 编排里直接以 QF/SF/BRONZE/F 标记轮次时，优先按文本识别阶段，
+    // 不依赖 roundNo ≥ 100 的第二阶段编号约定。
+    const roundText = match.round?.trim();
+    if (roundText && ["QF", "SF", "BRONZE", "F"].includes(roundText)) return roundText;
     if (
       typeof match.roundNo === 'number' &&
       isSecondStageFormalRoundNo(match.roundNo) &&
@@ -3433,6 +3990,26 @@ export class ScoringService {
     return base;
   }
 
+  /** 团体内所有子项（棒）的累计得分。 */
+  private async cumulativeForEncounter(teamMatchId: string) {
+    const rows = await this.prisma.game.findMany({
+      where: { match: { teamMatchId } },
+      select: { side1Score: true, side2Score: true },
+    });
+    return {
+      side1: rows.reduce((sum, row) => sum + (row.side1Score ?? 0), 0),
+      side2: rows.reduce((sum, row) => sum + (row.side2Score ?? 0), 0),
+    };
+  }
+
+  /** 追分赛目标分（chaseConfig.target），非追分赛返回 null。 */
+  private chaseTargetOf(competition?: { format?: string | null; chaseConfig?: unknown } | null): number | null {
+    if (!competition || competition.format !== 'CHASE') return null;
+    const raw = (competition.chaseConfig ?? {}) as { target?: number };
+    const target = Number(raw.target);
+    return Number.isFinite(target) && target > 0 ? target : 55;
+  }
+
   private async hydrateMatchSummary(match: {
     id: string;
     status: MatchStatus;
@@ -3448,8 +4025,13 @@ export class ScoringService {
       tournament: { id: string; name: string; edition: number };
     } | null;
     teamCompetitionItem?: { id: string; eventType: string } | null;
+    teamMatchId?: string | null;
+    lineupLocked?: boolean;
     teamMatch?: {
+      team1?: { id: string; name: string } | null;
+      team2?: { id: string; name: string } | null;
       teamCompetition: {
+        format?: string | null;
         tournament: { id: string; name: string; edition: number };
       };
     } | null;
@@ -3461,6 +4043,8 @@ export class ScoringService {
     const sideMap = await this.resolveSideMap([match.side1Id, match.side2Id]);
     const side1 = match.side1Id ? sideMap.get(match.side1Id) ?? null : null;
     const side2 = match.side2Id ? sideMap.get(match.side2Id) ?? null : null;
+    const side1View = side1 ? this.registrationView(side1) : null;
+    const side2View = side2 ? this.registrationView(side2) : null;
     const eventType = match.event?.type ?? match.teamCompetitionItem?.eventType ?? 'TEAM_COMPETITION';
     const tournament = match.event?.tournament ?? match.teamMatch?.teamCompetition.tournament ?? null;
 
@@ -3477,8 +4061,17 @@ export class ScoringService {
       venue: match.venue ? { id: match.venue.id, name: match.venue.name } : null,
       scheduledAt: match.scheduledAt,
       durationMinutes: match.durationMinutes,
-      side1: side1 ? this.registrationView(side1) : null,
-      side2: side2 ? this.registrationView(side2) : null,
+      side1: side1View,
+      side2: side2View,
+      // 团体赛：队伍名始终返回；名单填齐后 side1/side2 才是具体上场球员。
+      team1Name: match.teamMatch?.team1?.name ?? null,
+      team2Name: match.teamMatch?.team2?.name ?? null,
+      side1Name: side1View?.name ?? null,
+      side2Name: side2View?.name ?? null,
+      lineupPending: Boolean(match.teamMatchId) && !match.lineupLocked,
+      // 追分赛（5 棒累计到 55）走专用记分页，裁判端据 teamMatchId 直接跳转。
+      teamMatchId: match.teamMatchId ?? null,
+      chase: match.teamMatch?.teamCompetition.format === 'CHASE',
       games: match.games,
     };
   }

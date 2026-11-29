@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Param,
   Patch,
   Post,
@@ -30,6 +31,7 @@ import {
   UpdatePaymentTeamDto,
 } from './dto/payment.dto';
 import { PaymentsService } from './payments.service';
+import { OpcpayService } from './opcpay.service';
 
 type AuthedRequest = { user: { id: string; username?: string | null; role: Role } };
 
@@ -39,11 +41,17 @@ type AuthedRequest = { user: { id: string; username?: string | null; role: Role 
 @Roles(Role.ADMIN, Role.ROOT)
 @Controller('admin/competitions/:competitionId/payments')
 export class AdminPaymentsController {
-  constructor(private paymentsService: PaymentsService) {}
+  constructor(private paymentsService: PaymentsService, private onlinePayments: OpcpayService) {}
 
   @Get()
   overview(@Param('competitionId') competitionId: string) {
     return this.paymentsService.overview(competitionId);
+  }
+
+  @Get('online-notices')
+  @Header('Cache-Control', 'private, no-store')
+  onlineNotices(@Param('competitionId') competitionId: string) {
+    return this.onlinePayments.notices(competitionId);
   }
 
   @Get('settings')

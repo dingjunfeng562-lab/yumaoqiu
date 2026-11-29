@@ -48,6 +48,7 @@ import {
   QuickTeamPreviewDto,
   ReplaceTeamMembersDto,
   SetTeamLineupsDto,
+  ClearTeamLineupsDto,
   TeamCompetitionItemDto,
   TeamCompetitionFormat,
   UpdateTeamCompetitionDto,
@@ -148,6 +149,7 @@ const TEAM_ENCOUNTER_DETAIL_INCLUDE = {
     orderBy: { matchNo: 'asc' },
   },
   lineups: { include: { player1: true, player2: true } },
+  chaseGames: { include: { segments: { orderBy: { idx: 'asc' } } }, orderBy: { gameNo: 'asc' } },
 } as const satisfies Prisma.TeamMatchInclude;
 
 type TeamEncounterDetail = Prisma.TeamMatchGetPayload<{
@@ -209,6 +211,7 @@ export class TeamCompetitionsService {
         playAllMatches: dto.playAllMatches ?? false,
         thirdPlaceMode: dto.thirdPlaceMode ?? TeamThirdPlaceMode.BY_RECORD,
         ...this.formatData(dto),
+        ...(dto.format === TeamCompetitionFormat.CHASE && dto.chaseConfig !== undefined ? { chaseConfig: dto.chaseConfig as Prisma.InputJsonValue } : {}),
         ...this.scoringData(dto),
         isPublished: dto.isPublished ?? false,
         items: {
@@ -284,6 +287,8 @@ export class TeamCompetitionsService {
           ...(dto.playAllMatches !== undefined ? { playAllMatches: dto.playAllMatches } : {}),
           ...(dto.thirdPlaceMode !== undefined ? { thirdPlaceMode: dto.thirdPlaceMode } : {}),
           ...this.formatData(dto),
+          ...(dto.format === TeamCompetitionFormat.CHASE && dto.chaseConfig !== undefined ? { chaseConfig: dto.chaseConfig as Prisma.InputJsonValue } : {}),
+          ...(dto.format !== undefined && dto.format !== TeamCompetitionFormat.CHASE ? { chaseConfig: Prisma.DbNull } : {}),
           ...this.scoringData(dto),
           ...(dto.isPublished !== undefined ? { isPublished: dto.isPublished } : {}),
         },
@@ -941,6 +946,32 @@ export class TeamCompetitionsService {
     return played > 0;
   }
 
+  /** 追分赛结束：写入胜负并把胜方填入下一轮签位（追分赛不生成单项 Match）。 */
+  async advanceChaseWinner(teamMatchId: string, winnerTeamId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const encounter = await tx.teamMatch.findUnique({ where: { id: teamMatchId } });
+      if (!encounter || encounter.stage === 'GROUP') return null;
+      const next = await tx.teamMatch.findUnique({
+        where: { teamCompetitionId_roundNo_matchNo: {
+          teamCompetitionId: encounter.teamCompetitionId, roundNo: encounter.roundNo + 1, matchNo: Math.ceil(encounter.matchNo / 2),
+        } },
+      });
+      if (!next) return null;
+      await this.lockEncounter(tx, next.id);
+      const key = encounter.matchNo % 2 === 1 ? 'team1Id' : 'team2Id';
+      const updated = await tx.teamMatch.update({ where: { id: next.id }, data: { [key]: winnerTeamId } });
+      if (next.round !== 'F') return updated;
+      const loserTeamId = encounter.team1Id === winnerTeamId ? encounter.team2Id : encounter.team1Id;
+      if (!loserTeamId) return updated;
+      const bronze = await tx.teamMatch.findUnique({ where: { teamCompetitionId_roundNo_matchNo: {
+        teamCompetitionId: encounter.teamCompetitionId, roundNo: next.roundNo, matchNo: 2,
+      } } });
+      if (!bronze || bronze.round !== 'BRONZE') return updated;
+      await this.lockEncounter(tx, bronze.id);
+      return tx.teamMatch.update({ where: { id: bronze.id }, data: { [key]: loserTeamId } });
+    });
+  }
+
   private async createEncounterMatches(tx: Prisma.TransactionClient, encounter: TeamMatch, items: TeamCompetitionItem[]) {
     if (await tx.match.count({ where: { teamMatchId: encounter.id } })) return;
     await tx.match.createMany({ data: items.map((item, index) => ({
@@ -1074,11 +1105,85 @@ export class TeamCompetitionsService {
     return this.getTeamMatchLineups(teamMatchId);
   }
 
+  /**
+   * 裁判端填报单项名单：只能从该队成员里选人，校验沿用管理员那套
+   * （性别、同队不重复、兼项上限、子项未开赛/未锁定），填完即锁定。
+   */
+  async saveRefereeItemLineup(
+    teamMatchId: string,
+    itemId: string,
+    input: { team1Player1Id: string; team1Player2Id?: string | null; team2Player1Id: string; team2Player2Id?: string | null },
+    actorName?: string | null,
+  ) {
+    const encounter = await this.prisma.teamMatch.findUnique({
+      where: { id: teamMatchId },
+      select: { team1Id: true, team2Id: true, teamCompetitionId: true, teamCompetition: { select: { format: true } } },
+    });
+    if (!encounter) throw new NotFoundException('团体对阵不存在');
+    if (!encounter.team1Id || !encounter.team2Id) throw new BadRequestException('请等待双方队伍确定后填报名单');
+    const selections = [
+      { teamId: encounter.team1Id, teamCompetitionItemId: itemId, player1Id: input.team1Player1Id, player2Id: input.team1Player2Id ?? null },
+      { teamId: encounter.team2Id, teamCompetitionItemId: itemId, player1Id: input.team2Player1Id, player2Id: input.team2Player2Id ?? null },
+    ];
+    await this.setTeamLineups(teamMatchId, { selections, lock: true } as any);
+    const match = await this.prisma.match.findFirst({
+      where: { teamMatchId, teamCompetitionItemId: itemId },
+      select: { id: true, matchNo: true },
+    });
+    if (match) {
+      await this.prisma.matchEvent.create({
+        data: {
+          matchId: match.id,
+          type: 'WARNING',
+          note: `裁判填报出场名单（第 ${match.matchNo} 项）${actorName ? ` · ${actorName}` : ''}`,
+        },
+      });
+    }
+    return { ok: true };
+  }
+
+  /**
+   * 取消填报：清空本项双方出场名单并解除锁定（开赛前可用）。
+   * 已开赛或已结束的子项保留原出场记录，不允许取消。
+   */
+  async clearTeamLineups(teamMatchId: string, dto: ClearTeamLineupsDto) {
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockEncounter(tx, teamMatchId);
+      const encounter = await tx.teamMatch.findUnique({
+        where: { id: teamMatchId },
+        include: { matches: { include: { teamCompetitionItem: true, games: true } } },
+      });
+      if (!encounter) throw new NotFoundException('团体对阵不存在');
+      if (encounter.status === MatchStatus.COMPLETED || encounter.status === MatchStatus.CANCELLED) {
+        throw new ConflictException('团体对阵已结束，不能取消填报');
+      }
+      const match = encounter.matches.find(m => m.teamCompetitionItemId === dto.teamCompetitionItemId);
+      if (!match) throw new NotFoundException('出场项目不属于该对阵');
+      if (match.status === MatchStatus.COMPLETED || match.status === MatchStatus.CANCELLED) {
+        throw new ConflictException('本项已结束，不能取消填报');
+      }
+      if (match.status !== MatchStatus.PENDING || match.startedAt || match.games.length) {
+        throw new ConflictException('本项已开赛，不能取消填报');
+      }
+      if (match.lineupLocked && !dto.overrideConfirmed) {
+        throw new ConflictException('本项名单已锁定，取消填报会清空双方名单，须先确认');
+      }
+      const removed = await tx.teamLineup.deleteMany({
+        where: { teamMatchId, teamCompetitionItemId: dto.teamCompetitionItemId },
+      });
+      await tx.match.update({ where: { id: match.id }, data: { side1Id: null, side2Id: null, lineupLocked: false } });
+      if (removed.count) {
+        await tx.matchEvent.create({ data: { matchId: match.id, type: 'WARNING', note: `取消填报：清空本项双方出场名单（${removed.count} 条）` } });
+      }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    return this.getTeamMatchLineups(teamMatchId);
+  }
+
   private async lockEncounter(tx: Prisma.TransactionClient, teamMatchId: string) {
     await tx.$queryRaw`SELECT id FROM TeamMatch WHERE id = ${teamMatchId} FOR UPDATE`;
   }
 
-  async prepareScoring(tx: Prisma.TransactionClient, matchId: string, options: { starting?: boolean; correcting?: boolean; forfeiting?: boolean; expectedUpdatedAt?: Date } = {}) {
+  async lockScoringMatch(tx: Prisma.TransactionClient, matchId: string) {
     const ref = await tx.match.findUnique({ where: { id: matchId }, select: { teamMatchId: true, eventId: true, teamMatch: { select: { teamCompetitionId: true } } } });
     if (!ref) throw new NotFoundException('场次不存在');
     // Use the same lock order as result reset, then revalidate the state read
@@ -1087,6 +1192,11 @@ export class TeamCompetitionsService {
     else if (ref.eventId) await tx.$queryRaw`SELECT id FROM Event WHERE id = ${ref.eventId} FOR UPDATE`;
     if (ref.teamMatchId) await this.lockEncounter(tx, ref.teamMatchId);
     await tx.$queryRaw`SELECT id FROM \`Match\` WHERE id = ${matchId} FOR UPDATE`;
+    return ref;
+  }
+
+  async prepareScoring(tx: Prisma.TransactionClient, matchId: string, options: { starting?: boolean; correcting?: boolean; forfeiting?: boolean; expectedUpdatedAt?: Date } = {}) {
+    const ref = await this.lockScoringMatch(tx, matchId);
     if (options.expectedUpdatedAt) {
       const current = await tx.match.findUniqueOrThrow({ where: { id: matchId }, select: { updatedAt: true } });
       if (current.updatedAt.getTime() !== options.expectedUpdatedAt.getTime()) throw new ConflictException('比赛状态已变化，请刷新后重试');
@@ -1120,7 +1230,7 @@ export class TeamCompetitionsService {
     }
     await this.prisma.match.update({
       where: { id: matchId },
-      data: { refereeId: dto.refereeId },
+      data: { refereeId: dto.refereeId, refereeClaimExpiresAt: null },
     });
     return this.prisma.match.findUniqueOrThrow({
       where: { id: matchId },
@@ -1223,6 +1333,36 @@ export class TeamCompetitionsService {
           resultDecided: official.resultDecided,
           scheduledAt: firstOpen?.scheduledAt?.toISOString() ?? null,
           venueName: firstOpen?.venue?.name ?? null,
+          chase: (() => {
+            const games = (encounter as any).chaseGames ?? [];
+            if (!games.length) return null;
+            const nameOf = new Map<string, string>();
+            for (const lineup of encounter.lineups) {
+              nameOf.set(lineup.player1.id, lineup.player1.name);
+              if (lineup.player2) nameOf.set(lineup.player2.id, lineup.player2.name);
+            }
+            const last = games[games.length - 1];
+            return {
+              games: games.map((game: any) => ({ gameNo: game.gameNo, status: game.status, side1Score: game.side1Score, side2Score: game.side2Score, winnerTeamId: game.winnerTeamId })),
+              current: {
+                gameNo: last.gameNo,
+                status: last.status,
+                target: last.target,
+                side1Score: last.side1Score,
+                side2Score: last.side2Score,
+                segmentIndex: last.segmentIndex,
+                segments: last.segments.map((segment: any) => ({
+                  idx: segment.idx,
+                  itemId: segment.itemId,
+                  side1Score: segment.side1Score,
+                  side2Score: segment.side2Score,
+                  side1Players: [segment.side1Player1Id, segment.side1Player2Id].filter(Boolean).map((id: string) => nameOf.get(id) ?? ''),
+                  side2Players: [segment.side2Player1Id, segment.side2Player2Id].filter(Boolean).map((id: string) => nameOf.get(id) ?? ''),
+                })),
+              },
+            };
+          })(),
+
           children: encounter.matches.map((match) => {
             const showLineup = match.lineupLocked || match.status !== MatchStatus.PENDING;
             return {
@@ -1350,7 +1490,7 @@ export class TeamCompetitionsService {
       if (remainingMatchIds.length) {
         await tx.match.updateMany({
           where: { id: { in: remainingMatchIds } },
-          data: { status: MatchStatus.CANCELLED, winnerSide: null, finishedAt: new Date() },
+          data: { status: MatchStatus.CANCELLED, winnerSide: null, finishedAt: new Date(), refereeClaimExpiresAt: null },
         });
       }
     }
@@ -1794,6 +1934,7 @@ export class TeamCompetitionsService {
       playAllMatches: competition.playAllMatches,
       thirdPlaceMode: competition.thirdPlaceMode,
       format: competition.format,
+      chaseConfig: competition.chaseConfig,
       groupCount: competition.groupCount,
       advancePerGroup: competition.advancePerGroup,
       malePlayerCount: competition.malePlayerCount,
@@ -2058,7 +2199,7 @@ export class TeamCompetitionsService {
         throw new BadRequestException(`${teams.length} 支队伍不能分成 ${groupCount} 组（每组至少 2 队）`);
       }
       const advancePerGroup = dto.advancePerGroup ?? competition.advancePerGroup ?? null;
-      if (format === TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT) {
+      if (format === TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT || format === TeamCompetitionFormat.CHASE) {
         const minGroupSize = Math.floor(teams.length / groupCount);
         if (!advancePerGroup || advancePerGroup < 1 || advancePerGroup > minGroupSize) {
           throw new BadRequestException(`每组出线数须在 1 到 ${minGroupSize} 之间`);
@@ -2366,7 +2507,7 @@ export class TeamCompetitionsService {
         }
       }
       if (assigned.size !== teams.length) throw new BadRequestException('所有队伍都必须分配到小组');
-      if (competition.format === TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT && competition.advancePerGroup) {
+      if ((competition.format === TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT || competition.format === TeamCompetitionFormat.CHASE) && competition.advancePerGroup) {
         const smallest = Math.min(...dto.groups.map(g => g.teamIds.length));
         if (competition.advancePerGroup > smallest) {
           throw new BadRequestException(`每组出线 ${competition.advancePerGroup} 队，但最小的组只有 ${smallest} 队`);
@@ -2756,7 +2897,7 @@ export class TeamCompetitionsService {
         throw new NotFoundException('团体赛不存在');
       }
 
-      if (competition.format !== TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT) {
+      if (competition.format !== TeamCompetitionFormat.GROUP_PLUS_KNOCKOUT && competition.format !== TeamCompetitionFormat.CHASE) {
         throw new BadRequestException('只有小组+淘汰赛模式才能生成淘汰赛');
       }
 

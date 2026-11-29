@@ -48,3 +48,8 @@ outputs/camera-android/*.apk
 /clean-c-drive.ps1
 # 本地界面截图（可能含账号信息，不入库）
 /docs/*-preview.png
+
+# 本地备份与临时副本（不入库）
+*.bak
+*.bak-*
+infra/docker/.env.bak*

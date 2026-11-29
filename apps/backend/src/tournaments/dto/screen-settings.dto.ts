@@ -1,4 +1,4 @@
-import { IsInt, IsOptional, Max, Min } from 'class-validator';
+import { IsBoolean, IsInt, IsOptional, Max, Min, ValidateIf } from 'class-validator';
 
 export class ScreenSettingsDto {
   @IsInt()
@@ -44,4 +44,8 @@ export class ScreenSettingsDto {
   @Min(50)
   @Max(200)
   cardFontScale?: number;
+
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsBoolean()
+  hideEmptyCourts?: boolean;
 }

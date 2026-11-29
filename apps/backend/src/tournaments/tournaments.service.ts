@@ -76,14 +76,17 @@ export class TournamentsService {
     const columns = courtCount <= 3 ? Math.max(1, courtCount) : courtCount <= 6 ? 3 : 4;
     const defaultCardWidth = courtCount > 6 ? 770 : 560;
     const defaultCardHeight = courtCount > 6 ? 495 : 360;
-    const defaultCardFontScale = courtCount > 6 ? 150 : 100;
-    const defaults = { columns, rows: Math.min(8, Math.max(1, Math.ceil(courtCount / columns))), scale: 100, titleFontSize: 48, cardWidth: defaultCardWidth, cardHeight: defaultCardHeight, boundaryPadding: 0, cardFontScale: defaultCardFontScale };
+    const defaultCardFontScale = 174;
+    const defaults = { columns, rows: Math.min(8, Math.max(1, Math.ceil(courtCount / columns))), scale: 100, titleFontSize: 48, cardWidth: defaultCardWidth, cardHeight: defaultCardHeight, boundaryPadding: 0, cardFontScale: defaultCardFontScale, hideEmptyCourts: true };
     return { settings: tournament.screenSettings ?? defaults, defaults, courtCount };
   }
 
   async updateScreenSettings(id: string, dto: ScreenSettingsDto) {
     const current = await this.getScreenSettings(id);
-    await this.prisma.tournament.update({ where: { id }, data: { screenSettings: { cardWidth: current.defaults.cardWidth, cardHeight: current.defaults.cardHeight, boundaryPadding: 0, cardFontScale: current.defaults.cardFontScale, ...dto } } });
+    const saved = current.settings;
+    const hideEmptyCourts = saved && typeof saved === 'object' && !Array.isArray(saved) && typeof saved.hideEmptyCourts === 'boolean'
+      ? saved.hideEmptyCourts : current.defaults.hideEmptyCourts;
+    await this.prisma.tournament.update({ where: { id }, data: { screenSettings: { cardWidth: current.defaults.cardWidth, cardHeight: current.defaults.cardHeight, boundaryPadding: 0, cardFontScale: current.defaults.cardFontScale, ...dto, hideEmptyCourts: dto.hideEmptyCourts ?? hideEmptyCourts } } });
     return this.getScreenSettings(id);
   }
 
@@ -114,15 +117,15 @@ export class TournamentsService {
           // 赛事报名码：一个赛事一个码，扫码后报名人自己选组别。
           registrationCode: await this.uniqueRegistrationCode(tx),
           registrationCodeEnabled: true,
-          // 超级管理员创建时直接审核通过；其他人新建的赛事进入待审核，
-          // 审核通过前不对外显示。
-          approvalStatus: superAdmin
+          // 只有超级管理员(ROOT)本人创建的赛事才直接通过审核；
+          // 其他账号（包括管理员）新建的赛事一律待审核，审核通过前不能记分。
+          approvalStatus: user?.role === Role.ROOT
             ? TournamentApprovalStatus.APPROVED
             : TournamentApprovalStatus.PENDING,
           submittedById: user?.id ?? null,
-          approvedById: superAdmin ? user?.id ?? null : null,
-          approvedAt: superAdmin ? new Date() : null,
-          isPublished: superAdmin,
+          approvedById: user?.role === Role.ROOT ? user.id : null,
+          approvedAt: user?.role === Role.ROOT ? new Date() : null,
+          isPublished: user?.role === Role.ROOT,
           showOnHome: superAdmin ? Boolean(dto.showOnHome) : false,
         },
       });

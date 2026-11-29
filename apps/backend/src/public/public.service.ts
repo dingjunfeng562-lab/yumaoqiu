@@ -24,6 +24,7 @@ import { VersionedCache } from '../common/versioned-cache';
 import { CoalescingRunner } from '../common/coalescing-runner';
 import { teamCompetitionLabel } from '../common/team-competition-label';
 import { groupCodeSortValue } from '../common/group-code';
+import { secondStageRankingLimit } from '../common/second-stage-bracket';
 
 const gzipAsync = promisify(gzip);
 
@@ -899,6 +900,9 @@ export class PublicService {
           );
           const standings = this.eventStandings(event, registrationMap);
           const completedMatches = event.matches.filter((match) => match.status === MatchStatus.COMPLETED);
+          const rankingLimit = event.secondStage?.rankingLimit == null
+            ? event.rankingLimit
+            : Math.min(event.rankingLimit ?? Infinity, secondStageRankingLimit(event.secondStage));
 
           return {
             id: event.id,
@@ -908,8 +912,8 @@ export class PublicService {
             registrations: event.registrations.length,
             matches: event.matches.length,
             completedMatches: completedMatches.length,
-            rankingLimit: event.rankingLimit,
-            standings: limitRankings(standings, event.rankingLimit).map((row) => ({
+            rankingLimit,
+            standings: limitRankings(standings, rankingLimit).map((row) => ({
               id: row.id, rank: row.rank, name: row.name,
               teamName: registrationMap.get(row.id)?.teamName ?? null,
             })),
@@ -951,6 +955,117 @@ export class PublicService {
     };
   }
 
+
+  /** 学校积分榜：只统计各项目第 1-8 名，按选手所属学校累加。 */
+  async getSchoolPoints(tournamentId?: string) {
+    if (!tournamentId) {
+      return {
+        tournaments: await this.prisma.tournament.findMany({
+          where: { isPublished: true, approvalStatus: 'APPROVED' },
+          select: { id: true, name: true },
+          orderBy: [{ startDate: 'desc' }, { edition: 'desc' }],
+        }),
+        generatedAt: new Date().toISOString(),
+      };
+    }
+    const tournament = await this.prisma.tournament.findFirst({
+      where: { id: tournamentId, isPublished: true, approvalStatus: 'APPROVED' },
+      include: {
+        events: {
+          include: {
+            registrations: {
+              where: { status: RegistrationStatus.APPROVED },
+              include: { player1: true, player2: true },
+            },
+            matches: {
+              include: { games: { orderBy: { gameNo: 'asc' } } },
+              orderBy: [{ roundNo: 'asc' }, { matchNo: 'asc' }],
+            },
+          },
+          orderBy: { type: 'asc' },
+        },
+      },
+    });
+    if (!tournament) return { tournament: null, schools: [], generatedAt: new Date().toISOString() };
+
+    const pointsTable: Record<string, number> = {
+      '1': 8, '2': 7, '3': 6, '4': 5, '5': 4, '6': 3, '7': 2, '8': 1,
+    };
+    const roundLabel = (round: string) => {
+      const map: Record<string, string> = {
+        QF: '1/4 决赛', SF: '半决赛', F: '决赛', BRONZE: '季军赛',
+        '5-8名半决赛': '5-8 名半决赛', '5-6名决赛': '5-6 名决赛', '7-8名决赛': '7-8 名决赛',
+      };
+      if (map[round]) return map[round];
+      return /^\d+$/.test(round) ? '小组赛' : round;
+    };
+    const schoolOf = (registration: any) => {
+      const units = [registration.player1?.affiliation, registration.player2?.affiliation]
+        .map((value: string | null | undefined) => value?.trim() ?? '')
+        .filter(Boolean);
+      return [...new Set(units)].join(' / ') || '未填写学校';
+    };
+    const nameOf = (registration: any) =>
+      registration.player2
+        ? `${registration.player1.name} / ${registration.player2.name}`
+        : registration.player1.name;
+
+    const schoolMap = new Map<string, {
+      school: string; points: number; players: any[];
+    }>();
+
+    for (const event of tournament.events) {
+      if (event.mixHostId) continue;
+      const registrationMap = new Map(event.registrations.map((registration) => [registration.id, registration]));
+      for (const registration of event.registrations) {
+        const rank = registration.finalRank;
+        if (!rank || rank < 1 || rank > 8) continue;
+        const school = schoolOf(registration);
+        const points = pointsTable[String(rank)] ?? 0;
+        const matches = event.matches
+          .filter((match) => match.side1Id === registration.id || match.side2Id === registration.id)
+          .map((match) => {
+            const isSide1 = match.side1Id === registration.id;
+            const other = registrationMap.get((isSide1 ? match.side2Id : match.side1Id) ?? '');
+            return {
+              round: roundLabel(match.round ?? ''),
+              roundRaw: match.round,
+              opponent: other ? nameOf(other) : '待定',
+              scoreText: match.games.map((game) => `${game.side1Score}:${game.side2Score}`).join(' / '),
+              status: match.status,
+              won: match.winnerSide == null ? null : (isSide1 ? match.winnerSide === 1 : match.winnerSide === 2),
+            };
+          });
+        const bucket = schoolMap.get(school) ?? { school, points: 0, players: [] };
+        bucket.points += points;
+        bucket.players.push({
+          id: registration.id,
+          name: nameOf(registration),
+          eventType: event.type,
+          eventTypeLabel: EVENT_TYPE_LABELS[event.type] ?? event.type,
+          rank,
+          points,
+          matches,
+        });
+        schoolMap.set(school, bucket);
+      }
+    }
+
+    const schools = [...schoolMap.values()]
+      .map((item) => ({
+        ...item,
+        players: item.players.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name, 'zh-CN')),
+      }))
+      .sort((a, b) => b.points - a.points || b.players.length - a.players.length || a.school.localeCompare(b.school, 'zh-CN'));
+
+    return {
+      tournament: { id: tournament.id, name: tournament.name },
+      pointsTable,
+      schools,
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
   private sideName(id: string | null, map: Map<string, any>) {
     if (!id) return '待定';
     const registration = map.get(id);
@@ -961,6 +1076,14 @@ export class PublicService {
     return registration.player2
       ? `${registration.player1.name} / ${registration.player2.name}`
       : registration.player1.name;
+  }
+
+  /** 签位、大屏用的单位：双打两人同单位只写一次。 */
+  private registrationAffiliation(registration: any) {
+    const units = [registration.player1?.affiliation, registration.player2?.affiliation]
+      .map((unit: string | null | undefined) => unit?.trim() ?? '')
+      .filter(Boolean);
+    return [...new Set(units)].join(' / ');
   }
 
   private publicBracketView(event: any) {
@@ -1016,6 +1139,7 @@ export class PublicService {
             members,
             seed: registration.seedRank,
             isBye: false,
+            affiliation: this.registrationAffiliation(registration),
           };
         });
     const groups = this.publicGroupsView(event.registrations);
@@ -1108,6 +1232,7 @@ export class PublicService {
         secondStageMode: 'MANUAL_BY_REFEREE',
         modeText: '裁判手动指定',
         rankingMode: 'TOP_8',
+        rankingLimit: secondStageRankingLimit(),
         rankingModeText: '取前8名',
         slotSourceText: '组委会手动安排',
         slots: [],
@@ -1117,6 +1242,7 @@ export class PublicService {
     }
 
     const rankingMode = String(stage.rankingMode ?? 'TOP_8');
+    const rankingLimit = secondStageRankingLimit(stage);
     // 第二阶段对阵卡片统一显示「队伍名称 + 队员名」：按 entrantId 实时回查报名信息，
     // 既能拿到双打队伍名/队员名，也兼容旧的快照数据（无需重新确认即可显示队伍名）。
     const membersOf = (id: string | null): string[] => {
@@ -1137,7 +1263,8 @@ export class PublicService {
       secondStageMode: stage.mode,
       modeText: '裁判手动指定',
       rankingMode,
-      rankingModeText: rankingMode === 'TOP_6' ? '取前6名' : '取前8名',
+      rankingLimit,
+      rankingModeText: `取前${rankingLimit}名`,
       slotSourceText: '组委会手动安排',
       confirmedAt: stage.confirmedAt?.toISOString?.() ?? null,
       finishedAt: stage.finishedAt?.toISOString?.() ?? null,
@@ -1424,6 +1551,7 @@ export class PublicService {
       members,
       seed: registration?.seedRank ?? null,
       isBye: false,
+      affiliation: registration ? this.registrationAffiliation(registration) : null,
     };
   }
 
@@ -1499,7 +1627,10 @@ export class PublicService {
   }
 
   private eventStandings(event: any, registrationMap: Map<string, any>) {
-    return applyFinalRankings(this.calculatedEventStandings(event, registrationMap), event.registrations);
+    const standings = applyFinalRankings(this.calculatedEventStandings(event, registrationMap), event.registrations);
+    return event.secondStage?.rankingLimit == null
+      ? standings
+      : limitRankings(standings, secondStageRankingLimit(event.secondStage));
   }
 
   private calculatedEventStandings(event: any, registrationMap: Map<string, any>) {
@@ -1633,7 +1764,7 @@ export class PublicService {
       }
     }
 
-    const rankLimit = secondStage.rankingMode === 'TOP_6' ? 6 : 8;
+    const rankLimit = secondStageRankingLimit(secondStage);
     const slotIds = new Set(
       (secondStage.slots ?? [])
         .map((slot: any) => slot.entrantId)
@@ -1646,7 +1777,14 @@ export class PublicService {
       }
     }
 
-    const eligibleRows = rows.filter((row) => !slotIds.size || slotIds.has(row.id));
+    const customRanking = secondStage.rankingLimit != null;
+    const customFinished = customRanking && secondStage.status === 'FINISHED';
+    const hasManualRanks = customRanking && event.registrations.some(
+      (registration: { finalRank?: number | null }) => registration.finalRank != null,
+    );
+    const eligibleRows = hasManualRanks
+      ? rows
+      : rows.filter((row) => customFinished ? rankMap.has(row.id) : !slotIds.size || slotIds.has(row.id));
     const usedRanks = new Set(rankMap.values());
     let fallbackRank = 1;
     const nextFallbackRank = () => {
@@ -1677,7 +1815,7 @@ export class PublicService {
           displayName: registrationMap.has(row.id) ? row.name : row.name,
         };
       })
-      .filter((row) => row.rank <= rankLimit)
+      .filter((row) => hasManualRanks || row.rank <= rankLimit)
       .sort((a, b) => a.rank - b.rank);
   }
 

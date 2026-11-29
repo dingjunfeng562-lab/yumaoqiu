@@ -3,6 +3,13 @@ import { EntrantType, EventType, PaymentStatus, Prisma, PrismaClient, Registrati
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
+export const ONLINE_CASH_NOTE = '支付宝自动确认';
+export const ONLINE_QUOTA_NOTE = '一人付权益抵扣';
+
+export async function lockPaymentRegistration(tx: Prisma.TransactionClient, id: string) {
+  await tx.$queryRaw`SELECT id FROM Registration WHERE id = ${id} FOR UPDATE`;
+}
+
 export type FeeSetting = {
   enabled: boolean;
   singlesFee: number;

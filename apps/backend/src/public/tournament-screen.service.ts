@@ -106,7 +106,7 @@ export class TournamentScreenService {
         return {
           ...court,
           match: {
-            id: match.id, status: match.status, round: match.round, matchNo: match.matchNo,
+            id: match.id, status: match.status, round: match.round, roundNo: match.roundNo, matchNo: match.matchNo,
             eventType: match.event?.type ?? match.teamCompetitionItem?.eventType ?? null,
             groupName: match.event?.group?.name ?? match.teamMatch?.teamCompetition.group?.name ?? null,
             gamesToWin: this.scoring.gamesToWinForMatch(match),

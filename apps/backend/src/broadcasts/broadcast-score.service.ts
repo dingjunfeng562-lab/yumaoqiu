@@ -146,7 +146,7 @@ export class BroadcastScoreService {
       }),
       side1: side(state.side1),
       side2: side(state.side2),
-      games: state.games.map((game) => ({
+      games: state.games.map((game: any) => ({
         gameNo: game.gameNo, side1Score: game.side1Score, side2Score: game.side2Score, winnerSide: game.winnerSide,
       })),
       currentGameNo: state.currentGame?.gameNo ?? null,

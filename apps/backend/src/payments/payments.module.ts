@@ -5,11 +5,12 @@ import { TeamCompetitionsModule } from '../team-competitions/team-competitions.m
 import { AdminPaymentsController } from './admin-payments.controller';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
+import { OpcpayService } from './opcpay.service';
 
 @Module({
   imports: [PrismaModule, CompetitionsModule, TeamCompetitionsModule],
   controllers: [AdminPaymentsController, PaymentsController],
-  providers: [PaymentsService],
+  providers: [PaymentsService, OpcpayService],
   exports: [PaymentsService],
 })
 export class PaymentsModule {}

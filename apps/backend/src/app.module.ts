@@ -16,6 +16,7 @@ import { ScoringModule } from './scoring/scoring.module';
 import { SchedulingModule } from './scheduling/scheduling.module';
 import { ExportsModule } from './exports/exports.module';
 import { TeamCompetitionsModule } from './team-competitions/team-competitions.module';
+import { TeamChaseModule } from './team-chase/team-chase.module';
 import { CompetitionsModule } from './competitions/competitions.module';
 import { AnnouncementsModule } from './announcements/announcements.module';
 import { PhotosModule } from './photos/photos.module';
@@ -51,6 +52,7 @@ import { CheckInModule } from './check-in/check-in.module';
     SchedulingModule,
     ExportsModule,
     TeamCompetitionsModule,
+    TeamChaseModule,
     CompetitionsModule,
     RegistrationGroupsModule,
     AnnouncementsModule,

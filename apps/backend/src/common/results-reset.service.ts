@@ -1,5 +1,5 @@
 import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Format, MatchStatus, Prisma, Role, ScoreSheetStatus, SecondStageStatus, TeamCompetitionFormat } from '@prisma/client';
+import { Format, MatchStatus, Prisma, Role, SecondStageStatus, TeamCompetitionFormat } from '@prisma/client';
 import { AuthActor } from '../auth/admin-scope';
 import { PrismaService } from '../prisma/prisma.service';
 import { ScoringService } from '../scoring/scoring.service';
@@ -8,32 +8,34 @@ import { isSecondStageFormalRoundNo, SECOND_STAGE_FORMAL_ROUND_NO_BASE } from '.
 import { resetElimination } from './reset-elimination';
 import { mixEventIds } from './event-mix';
 
-const emptyResult = { status: MatchStatus.PENDING, winnerSide: null, startedAt: null, finishedAt: null,
-  forfeitedSide: null, forfeitReason: null, refereeId: null };
+import { clearMatchResults } from './clear-match-results';
 
 @Injectable()
 export class ResultsResetService {
   private readonly logger = new Logger(ResultsResetService.name);
   constructor(private readonly prisma: PrismaService, private readonly scoring: ScoringService, private readonly gateway: ScoringGateway) {}
 
-  private requireRoot(actor: AuthActor) {
-    if (actor.role !== Role.ROOT) throw new ForbiddenException('仅超级管理员可清除比赛成绩');
-  }
-
-  private async clearMatches(tx: Prisma.TransactionClient, where: Prisma.MatchWhereInput) {
-    await tx.game.deleteMany({ where: { match: where } });
-    // Discard old points, serving/paused state, forfeits, cards and undo history.
-    await tx.matchEvent.deleteMany({ where: { match: where } });
-    // 签字确认过的电子比分单不再代表比赛结果：标为作废，记录和签名文件保留。
-    await tx.matchScoreSheet.updateMany({
-      where: { status: ScoreSheetStatus.VALID, match: where },
-      data: { status: ScoreSheetStatus.VOID, voidedAt: new Date(), voidReason: '超级管理员清除比赛成绩，签字作废' },
+  /**
+   * 清除成绩的权限：超级管理员不受限；普通管理员只能清理自己名下（submittedById）
+   * 的赛事，避免误清别人的赛事。
+   */
+  private async requireResetPermission(actor: AuthActor, tournamentId: string) {
+    if (actor.role === Role.ROOT) return;
+    if (actor.role !== Role.ADMIN) throw new ForbiddenException('没有清除比赛成绩的权限');
+    const owner = await this.prisma.tournament.findUnique({
+      where: { id: tournamentId }, select: { submittedById: true },
     });
-    await tx.match.updateMany({ where, data: emptyResult });
+    if (!owner || owner.submittedById !== actor.id) {
+      throw new ForbiddenException('只能清除自己名下赛事的成绩');
+    }
   }
 
   async resetTeam(teamCompetitionId: string, actor: AuthActor) {
-    this.requireRoot(actor);
+    const ownerCheck = await this.prisma.teamCompetition.findUnique({
+      where: { id: teamCompetitionId }, select: { tournamentId: true },
+    });
+    if (!ownerCheck) throw new NotFoundException('团体赛不存在');
+    await this.requireResetPermission(actor, ownerCheck.tournamentId);
     const result = await this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM TeamCompetition WHERE id = ${teamCompetitionId} FOR UPDATE`;
       const competition = await tx.teamCompetition.findUnique({ where: { id: teamCompetitionId } });
@@ -43,7 +45,10 @@ export class ResultsResetService {
       const encounters = await tx.teamMatch.findMany({ where: { teamCompetitionId }, include: { matches: true } });
       if (!encounters.length) throw new ConflictException('当前没有已生成的对阵');
       const matches = encounters.flatMap(encounter => encounter.matches);
-      await this.clearMatches(tx, { teamMatch: { teamCompetitionId } });
+      await clearMatchResults(tx, { teamMatch: { teamCompetitionId } }, '超级管理员清除比赛成绩，签字作废');
+      // 追分赛的累计分单独存在 TeamChaseGame/TeamChaseSegment，必须一起清掉，
+      // 否则后台清了比分，裁判端的累计分页仍停在原来的分数上。
+      await tx.teamChaseGame.deleteMany({ where: { teamMatchId: { in: encounters.map(encounter => encounter.id) } } });
       await tx.teamMatch.updateMany({ where: { teamCompetitionId }, data: {
         status: MatchStatus.PENDING, winnerTeamId: null, team1Wins: 0, team2Wins: 0,
       } });
@@ -79,7 +84,11 @@ export class ResultsResetService {
   }
 
   async resetEvent(eventId: string, actor: AuthActor) {
-    this.requireRoot(actor);
+    const ownerCheck = await this.prisma.event.findUnique({
+      where: { id: eventId }, select: { tournamentId: true },
+    });
+    if (!ownerCheck) throw new NotFoundException('单项不存在');
+    await this.requireResetPermission(actor, ownerCheck.tournamentId);
     const result = await this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM Event WHERE id = ${eventId} FOR UPDATE`;
       const event = await tx.event.findUnique({ where: { id: eventId } });
@@ -87,7 +96,7 @@ export class ResultsResetService {
       await tx.$queryRaw`SELECT id FROM \`Match\` WHERE eventId = ${eventId} ORDER BY id FOR UPDATE`;
       const matches = await tx.match.findMany({ where: { eventId } });
       if (!matches.length) throw new ConflictException('当前没有已生成的对阵');
-      await this.clearMatches(tx, { eventId });
+      await clearMatchResults(tx, { eventId }, '超级管理员清除比赛成绩，签字作废');
       const pureElimination = event.format === Format.SINGLE_ELIMINATION || event.format === Format.SINGLE_ELIMINATION_PLUS_GROUP_RANKING;
       const knockout = matches.filter(match => match.roundNo > 0 && !isSecondStageFormalRoundNo(match.roundNo));
       if (pureElimination) {

@@ -27,6 +27,29 @@ export class ScheduleBreakPeriodDto {
   durationMinutes: number;
 }
 
+export class BoardMoveDto {
+  @IsString()
+  matchId: string;
+
+  @Matches(/^[0-9a-f]{64}$/)
+  version: string;
+
+  @IsOptional() @IsString()
+  targetMatchId?: string;
+
+  @IsOptional() @IsString()
+  venueId?: string;
+
+  @IsOptional() @IsDateString()
+  scheduledAt?: string;
+
+  @IsOptional() @IsBoolean()
+  allowOutsideGroup?: boolean;
+
+  @IsOptional() @IsBoolean()
+  confirmConflicts?: boolean;
+}
+
 export class CreateVenueDto {
   @IsString()
   name: string;

@@ -1,12 +1,14 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   NotFoundException,
   Param,
   Patch,
   Post,
+  Put,
   Req,
   StreamableFile,
   UseGuards,
@@ -79,6 +81,43 @@ export class ScoringController {
 
   /** 比赛结束签字开关（按赛事）。 */
   @Roles(Role.ADMIN, Role.ROOT)
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Get('scoring/tournaments/:tournamentId/referee-courts')
+  refereeCourts(@Param('tournamentId') tournamentId: string, @Req() req: RequestWithUser) {
+    return this.scoringService.getRefereeCourtAssignments(tournamentId, req.user);
+  }
+
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Put('scoring/tournaments/:tournamentId/referee-courts/:userId')
+  saveRefereeCourts(
+    @Param('tournamentId') tournamentId: string,
+    @Param('userId') userId: string,
+    @Body() dto: { venueIds: string[] },
+    @Req() req: RequestWithUser,
+  ) {
+    return this.scoringService.setRefereeCourtAssignments(tournamentId, userId, dto?.venueIds ?? [], req.user);
+  }
+
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Put('scoring/tournaments/:tournamentId/referee-scan-scope')
+  saveRefereeScanScope(
+    @Param('tournamentId') tournamentId: string,
+    @Body() dto: { scanAllCourts: boolean },
+    @Req() req: RequestWithUser,
+  ) {
+    return this.scoringService.setRefereeScanAllCourts(tournamentId, Boolean(dto?.scanAllCourts), req.user);
+  }
+
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Delete('scoring/tournaments/:tournamentId/referee-grants/:userId')
+  revokeRefereeGrant(
+    @Param('tournamentId') tournamentId: string,
+    @Param('userId') userId: string,
+    @Req() req: RequestWithUser,
+  ) {
+    return this.scoringService.revokeRefereeGrant(tournamentId, userId, req.user);
+  }
+
   @Get('scoring/tournaments/:tournamentId/signature-setting')
   getSignatureSetting(@Param('tournamentId') tournamentId: string) {
     return this.scoreSheets.getSetting(tournamentId);
@@ -162,6 +201,38 @@ export class ScoringController {
     @Req() req: RequestWithUser,
   ) {
     return this.scoringService.listCourtMatches(tournamentId, venueId, req.user);
+  }
+
+  // 裁判端团体对阵详情：一个对阵里的所有子项。
+  @Roles(Role.REFEREE)
+  @Get('referee/team-matches/:teamMatchId')
+  getRefereeEncounter(@Param('teamMatchId') teamMatchId: string, @Req() req: RequestWithUser) {
+    return this.scoringService.getRefereeEncounter(teamMatchId, req.user);
+  }
+
+  // 裁判接手场次（对阵页直接进记分时用）
+  @Roles(Role.REFEREE)
+  @Post('referee/matches/:matchId/claim')
+  claimMatchAsReferee(@Param('matchId') matchId: string, @Req() req: RequestWithUser) {
+    return this.scoringService.claimMatchForReferee(matchId, req.user);
+  }
+
+  // 裁判端填报团体单项名单
+  @Roles(Role.REFEREE)
+  @Get('referee/team-matches/:teamMatchId/roster')
+  getRefereeRoster(@Param('teamMatchId') teamMatchId: string, @Req() req: RequestWithUser) {
+    return this.scoringService.getRefereeRoster(teamMatchId, req.user);
+  }
+
+  @Roles(Role.REFEREE)
+  @Put('referee/team-matches/:teamMatchId/lineups/:itemId')
+  saveRefereeLineup(
+    @Param('teamMatchId') teamMatchId: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: { team1Player1Id: string; team1Player2Id?: string | null; team2Player1Id: string; team2Player2Id?: string | null },
+    @Req() req: RequestWithUser,
+  ) {
+    return this.scoringService.saveRefereeLineup(teamMatchId, itemId, dto, req.user);
   }
 
   @Roles(Role.REFEREE)

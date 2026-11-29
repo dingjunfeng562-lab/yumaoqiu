@@ -29,6 +29,7 @@ import {
   RejectTeamDrawClearRequestDto,
   ReplaceTeamMembersDto,
   SetTeamLineupsDto,
+  ClearTeamLineupsDto,
   UpdateTeamCompetitionDto,
   UpdateTeamDto,
   GenerateGroupDrawDto,
@@ -205,6 +206,12 @@ export class TeamCompetitionsController {
   @Put('team-matches/:teamMatchId/lineups')
   setTeamLineups(@Param('teamMatchId') teamMatchId: string, @Body() dto: SetTeamLineupsDto) {
     return this.teamCompetitionsService.setTeamLineups(teamMatchId, dto);
+  }
+
+  // 取消填报：清空本项双方出场名单并解除锁定（开赛前）。
+  @Post('team-matches/:teamMatchId/lineups/clear')
+  clearTeamLineups(@Param('teamMatchId') teamMatchId: string, @Body() dto: ClearTeamLineupsDto) {
+    return this.teamCompetitionsService.clearTeamLineups(teamMatchId, dto);
   }
 
   @Patch('matches/:matchId/referee')

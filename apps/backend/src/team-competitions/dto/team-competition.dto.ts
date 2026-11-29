@@ -6,6 +6,7 @@ import {
   IsEnum,
   IsIn,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   Min,
@@ -60,6 +61,11 @@ export class TeamScoringDto {
   @Min(1)
   @Max(9)
   customGamesToWin?: number | null;
+
+  /** 追分赛配置：{ target, breakpoints, deuce, gamesToWin }，仅 format=CHASE 时生效。 */
+  @IsOptional()
+  @IsObject()
+  chaseConfig?: { target?: number; breakpoints?: number[]; deuce?: boolean; gamesToWin?: number };
 }
 
 export class TeamCompetitionItemDto {
@@ -407,6 +413,15 @@ export class TeamLineupSelectionDto {
   @IsOptional()
   @IsString()
   player2Id?: string;
+}
+
+export class ClearTeamLineupsDto {
+  @IsString()
+  teamCompetitionItemId: string;
+
+  @IsOptional()
+  @IsBoolean()
+  overrideConfirmed?: boolean;
 }
 
 export class SetTeamLineupsDto {

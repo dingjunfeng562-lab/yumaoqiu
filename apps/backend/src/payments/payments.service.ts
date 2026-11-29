@@ -1,7 +1,7 @@
 import { groupFields } from '../common/age-eligibility';
 import { legacyGroupId } from '../registration-groups/registration-groups.service';
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { EntrantType, EventType, PaymentStatus, Prisma, RegistrationStatus, TournamentPaymentSetting } from '@prisma/client';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { EntrantType, EventType, PaymentCollectionMethod, PaymentStatus, Prisma, RegistrationStatus, TournamentPaymentSetting } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { teamCompetitionLabel } from '../common/team-competition-label';
 import { entrantTypeLabel, eventDisplayLabel, normalizeRegistrationFieldRules } from '../common/entrant';
@@ -9,6 +9,8 @@ import { ChangeActor, ensureRegistrationEditable, requireAdminActor } from '../c
 import { CompetitionsService } from '../competitions/competitions.service';
 import { AdminCompetitionPlayerDto } from '../competitions/dto/competition-registration.dto';
 import { TeamCompetitionsService } from '../team-competitions/team-competitions.service';
+import { OpcpayService } from './opcpay.service';
+import { resolveGuestSubject, signGuestLink, TEAM_SUBJECT_PREFIX } from './guest-token';
 import {
   DeletePaymentEntriesDto,
   UpdateEditDeadlineDto,
@@ -21,13 +23,16 @@ import {
   FeeSetting,
   feeAmount,
   feeKindForEvent,
+  lockPaymentRegistration,
   normalizeContact,
+  ONLINE_CASH_NOTE,
+  ONLINE_QUOTA_NOTE,
   registrationDisplayName,
 } from './payment-rules';
 
 type Actor = { id: string; username?: string | null };
 
-type SettingView = Omit<TournamentPaymentSetting, 'id' | 'createdAt' | 'updatedAt'> & { groupLabel?: string };
+type SettingView = Omit<TournamentPaymentSetting, 'id' | 'createdAt' | 'updatedAt'> & { groupLabel?: string; onlineAvailable: boolean };
 
 /** 选手端看到的状态：除三种缴费状态外，还有「无需缴费」和「待审核」。 */
 export type PlayerPaymentStatus = PaymentStatus | 'NOT_REQUIRED' | 'PENDING_REVIEW' | 'REJECTED';
@@ -56,6 +61,8 @@ export type PaymentGroupView = {
   totalDue: number;
   totalPaid: number;
   items: PaymentItemView[];
+  // 查询报名命中游客报名时签发的短期缴费凭证，用于「去缴费」跳转；登录用户不填。
+  paymentToken?: string;
 };
 
 const ENTRANT_TYPES: EntrantType[] = [EntrantType.SCHOOL, EntrantType.SOCIAL];
@@ -70,6 +77,7 @@ export class PaymentsService {
     private prisma: PrismaService,
     private competitionsService: CompetitionsService,
     private teamCompetitionsService: TeamCompetitionsService,
+    @Optional() private onlinePayments?: OpcpayService,
   ) {}
 
   // ==================== 后台 ====================
@@ -85,15 +93,25 @@ export class PaymentsService {
     await this.ensureCompetition(competitionId);
     const group = await this.resolveGroup(competitionId, entrantType);
     const type = group.fieldTemplate === 'SCHOOL' ? EntrantType.SCHOOL : EntrantType.SOCIAL;
+    const where = { tournamentId_groupId: { tournamentId: competitionId, groupId: group.id } };
+    const previous = dto.collectionMethod == null
+      ? await this.prisma.tournamentPaymentSetting.findUnique({ where, select: { collectionMethod: true } })
+      : null;
+    const collectionMethod = dto.collectionMethod ?? previous?.collectionMethod ?? PaymentCollectionMethod.MANUAL;
     const data = {
       enabled: dto.enabled,
+      collectionMethod,
       singlesFee: dto.singlesFee,
       doublesFee: dto.doublesFee,
       teamFee: dto.teamFee,
       instructions: dto.instructions?.trim() || null,
     };
+    if (dto.enabled && collectionMethod === PaymentCollectionMethod.ONLINE) {
+      if (!this.onlinePayments) throw new BadRequestException('本组暂未配置支付宝套餐');
+      await this.onlinePayments.validateGroupSettings(group.id, data);
+    }
     return this.prisma.tournamentPaymentSetting.upsert({
-      where: { tournamentId_groupId: { tournamentId: competitionId, groupId: group.id } },
+      where,
       create: { tournamentId: competitionId, groupId: group.id, entrantType: type, ...data },
       update: data,
     });
@@ -176,6 +194,9 @@ export class PaymentsService {
           paidAmount: row.paidAmount,
           paidAt: row.paidAt,
           paymentNote: row.paymentNote,
+          paymentSource: row.paymentStatus === PaymentStatus.PAID && row.paymentConfirmedById === null
+            ? row.paymentNote === ONLINE_CASH_NOTE ? 'ALIPAY' : row.paymentNote?.startsWith(ONLINE_QUOTA_NOTE) ? 'OPCPAY_QUOTA' : null
+            : null,
           confirmedByName: row.paymentConfirmedById ? confirmerName.get(row.paymentConfirmedById) ?? null : null,
         };
       }),
@@ -280,8 +301,17 @@ export class PaymentsService {
     const operatorName = actor.username ?? null;
     let updated = 0;
     await this.prisma.$transaction(async (tx) => {
-      for (const row of registrations) {
-        if (row.paymentStatus === status) continue;
+      for (const row of [...registrations].sort((left, right) => left.id.localeCompare(right.id))) {
+        await lockPaymentRegistration(tx, row.id);
+        const current = await tx.registration.findUnique({ where: { id: row.id }, select: { paymentStatus: true } });
+        if (!current || current.paymentStatus === status) continue;
+        if (process.env.opcpay_api_key?.trim()) {
+          const pending = await tx.onlineRegistrationPayment.findFirst({
+            where: { registrationId: row.id, consumeAt: { not: null }, settledAt: null, reviewReason: null },
+            select: { id: true },
+          });
+          if (pending) throw new ConflictException('该报名正在核验权益抵扣，请稍后再确认缴费');
+        }
         const amount = this.recordedAmount(status, settings.get(this.key(competitionId, row.event.groupId ?? row.event.entrantType)), feeKindForEvent(row.event.type));
         await tx.registration.update({ where: { id: row.id }, data: this.statusData(status, amount, actor.id, note) });
         await tx.paymentLog.create({
@@ -291,7 +321,7 @@ export class PaymentsService {
             registrationId: row.id,
             targetName: registrationDisplayName(row).slice(0, 191),
             itemName: eventDisplayLabel(row.event).slice(0, 120),
-            fromStatus: row.paymentStatus,
+            fromStatus: current.paymentStatus,
             toStatus: status,
             amount,
             note,
@@ -430,15 +460,66 @@ export class PaymentsService {
     return this.groupsForCompetitionRegistrations(registrations);
   }
 
-  /** 游客凭报名编号查看本次报名的缴费情况。 */
+  /** 游客凭报名编号（或查询页签发的短期凭证）查看本次报名的缴费情况；团体赛按队伍返回。 */
   async guestPayment(competitionId: string, token: string) {
+    const subject = await resolveGuestSubject(this.prisma, competitionId, token);
+    if (!subject) throw new NotFoundException('报名记录不存在');
+    if (subject.kind === 'TEAM') {
+      const group = await this.teamPaymentGroup(subject.id);
+      if (!group) throw new NotFoundException('报名记录不存在');
+      return group;
+    }
     const registration = await this.prisma.competitionRegistration.findFirst({
-      where: { competitionId, guestToken: token },
+      where: { id: subject.id },
       include: this.competitionRegistrationInclude(),
     });
     if (!registration) throw new NotFoundException('报名记录不存在');
     const [group] = await this.groupsForCompetitionRegistrations([registration]);
     return group ?? null;
+  }
+
+  /** 团体赛一支队伍的缴费信息（金额按队收）。 */
+  private async teamPaymentGroup(teamId: string) {
+    const team = await this.prisma.team.findFirst({
+      where: { id: teamId },
+      include: { teamCompetition: { include: { tournament: { select: { id: true, name: true } } } } },
+    });
+    if (!team) return null;
+    const competition = team.teamCompetition;
+    const settings = await this.settingMap([competition.tournamentId]);
+    const builder = new GroupBuilder(settings);
+    builder.add(competition.tournament, competition.entrantType, {
+      groupId: competition.groupId,
+      groupLabel: competition.name,
+      id: `${TEAM_SUBJECT_PREFIX}${team.id}`,
+      kind: 'TEAM',
+      itemName: teamCompetitionLabel(competition.name),
+      name: team.name,
+      feeKind: 'TEAM',
+      paymentStatus: team.paymentStatus,
+      paidAmount: team.paidAmount,
+      paidAt: team.paidAt,
+    });
+    return builder.build()[0] ?? null;
+  }
+
+  /** 查询报名命中游客报名时签发短期缴费凭证（只对已通过审核且待缴费的报名）。 */
+  private guestPaymentLink(cache: Map<string, string>, row: {
+    status: RegistrationStatus;
+    paymentStatus: PaymentStatus;
+    event: { tournament: { id: string } };
+    competitionRegistration: { id: string; userId: string | null } | null;
+  }) {
+    const registration = row.competitionRegistration;
+    if (!registration || registration.userId || row.status !== RegistrationStatus.APPROVED ||
+        row.paymentStatus !== PaymentStatus.UNPAID) return undefined;
+    const key = `${row.event.tournament.id}:${registration.id}`;
+    let link = cache.get(key);
+    if (!link) {
+      link = signGuestLink(row.event.tournament.id, registration.id);
+      cache.set(key, link);
+    }
+    return link;
   }
 
   /**
@@ -470,6 +551,7 @@ export class PaymentsService {
             event: { include: { tournament: { select: { id: true, name: true } } } },
             player1: playerName,
             player2: playerName,
+            competitionRegistration: { select: { id: true, userId: true } },
           },
           orderBy: { createdAt: 'desc' },
         })
@@ -529,6 +611,7 @@ export class PaymentsService {
         });
       }
     }
+    const guestLinks = new Map<string, string>();
     for (const row of registrations) {
       builder.add(row.event.tournament, row.event.entrantType, {
           groupId: row.event.groupId,
@@ -541,13 +624,15 @@ export class PaymentsService {
         paymentStatus: row.paymentStatus,
         paidAmount: row.paidAmount,
         paidAt: row.paidAt,
+          note: row.paymentConfirmedById === null && row.paymentNote?.startsWith(ONLINE_QUOTA_NOTE) ? row.paymentNote : null,
+        paymentToken: this.guestPaymentLink(guestLinks, row),
       });
     }
     for (const team of teams) {
       builder.add(team.teamCompetition.tournament, team.teamCompetition.entrantType, {
           groupId: team.teamCompetition.groupId,
           groupLabel: team.teamCompetition.name,
-        id: team.id,
+        id: `${TEAM_SUBJECT_PREFIX}${team.id}`,
         kind: 'TEAM',
         itemName: teamCompetitionLabel(team.teamCompetition.name),
         name: team.name,
@@ -555,6 +640,9 @@ export class PaymentsService {
         paymentStatus: team.paymentStatus,
         paidAmount: team.paidAmount,
         paidAt: team.paidAt,
+        paymentToken: team.paymentStatus === PaymentStatus.UNPAID
+          ? signGuestLink(team.teamCompetition.tournament.id, `${TEAM_SUBJECT_PREFIX}${team.id}`)
+          : undefined,
       });
     }
 
@@ -611,6 +699,7 @@ export class PaymentsService {
           paymentStatus: entry.paymentStatus,
           paidAmount: entry.paidAmount,
           paidAt: entry.paidAt,
+          note: entry.paymentConfirmedById === null && entry.paymentNote?.startsWith(ONLINE_QUOTA_NOTE) ? entry.paymentNote : null,
         });
       }
     }
@@ -642,6 +731,8 @@ export class PaymentsService {
       groupId: row?.groupId ?? (type === 'SCHOOL' || type === 'SOCIAL' ? legacyGroupId(competitionId, type) : type),
       entrantType: row?.entrantType ?? (type === 'SCHOOL' ? EntrantType.SCHOOL : EntrantType.SOCIAL),
       enabled: row?.enabled ?? false,
+      collectionMethod: row?.collectionMethod ?? PaymentCollectionMethod.MANUAL,
+      onlineAvailable: this.onlinePayments?.hasConfiguredGroup(row?.groupId ?? type) ?? false,
       singlesFee: row?.singlesFee ?? 0,
       doublesFee: row?.doublesFee ?? 0,
       teamFee: row?.teamFee ?? 0,
@@ -690,6 +781,7 @@ type BuilderItem = {
   paymentStatus?: PaymentStatus;
   paidAmount?: number | null;
   paidAt?: Date | null;
+  paymentToken?: string;
 };
 
 /** 把参赛项按「赛事 + 组别」归组，并计算每项金额和选手端状态。 */
@@ -724,6 +816,7 @@ export class GroupBuilder {
     if (status === PaymentStatus.UNPAID) group.totalDue += amount;
     if (status === PaymentStatus.PAID) group.totalPaid += amount;
     if ((fee > 0 && status !== 'REJECTED') || status === PaymentStatus.PAID) group.required = true;
+    if (item.paymentToken && status === PaymentStatus.UNPAID && !group.paymentToken) group.paymentToken = item.paymentToken;
     // 审核通过后才缴费：待审核或被驳回的项目不展示收款方式。
     if (group.required && status !== 'PENDING_REVIEW' && status !== 'REJECTED') {
       group.instructions = setting?.instructions ?? null;

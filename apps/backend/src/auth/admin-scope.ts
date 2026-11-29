@@ -1,6 +1,7 @@
-import { Prisma, Role } from '@prisma/client';
+import { Role } from '@prisma/client';
+import type { PermissionUser } from './permissions';
 
-export type AuthActor = { id: string; role: Role; permissions?: Prisma.JsonValue };
+export type AuthActor = PermissionUser & { id: string };
 export const MANAGED_ROLES: Role[] = [Role.PLAYER, Role.REFEREE, Role.PHOTOGRAPHER];
 export const STAFF_ROLES: Role[] = [Role.REFEREE, Role.PHOTOGRAPHER];
 
