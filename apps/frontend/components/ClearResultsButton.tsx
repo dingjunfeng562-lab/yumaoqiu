@@ -11,7 +11,8 @@ export default function ClearResultsButton({ scope, id, token, disabled, onChang
 }) {
   const access = useCurrentAccess();
   const [busy, setBusy] = useState(false);
-  const allowed = access.role === 'ROOT';
+  // 超级管理员全赛事；管理员可清自己名下的赛事（后端校验归属）。
+  const allowed = access.role === 'ROOT' || access.role === 'ADMIN';
   async function clear() {
     if (busy || !allowed || !id || !token) return;
     setBusy(true);
@@ -27,7 +28,7 @@ export default function ClearResultsButton({ scope, id, token, disabled, onChang
   const unavailable = !allowed || disabled || !id || busy;
   return <Tooltip title={allowed
     ? '丢弃当前项目的全部比分、胜负、弃权和排名，撤回由成绩产生的晋级，并释放裁判认领。保留分组、签表位置、场地和时间；裁判需重新接手，轮空仍按原签位处理。'
-    : '仅超级管理员可清除比分并撤回晋级'}>
+    : '超级管理员可清除任意赛事；管理员只能清除自己名下赛事'}>
     <span><Popconfirm title="清除全部比分，保留对阵？"
       description="已得比分和比赛结果将全部作废，分组积分与排名归零，已晋级的队伍撤回，裁判需重新接手，无法撤销。"
       okText="丢弃全部成绩" cancelText="取消" okButtonProps={{ danger: true }}

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Alert, Button, ConfigProvider, Form, InputNumber, Slider, Space, theme } from 'antd';
+import { Alert, Button, ConfigProvider, Form, InputNumber, Slider, Space, Switch, theme } from 'antd';
 import { apiFetch } from '@/lib/api';
 import { boardScale, screenCardFontScale, screenCardHeight, screenCardWidth, screenLayout, MAX_SCREEN_COLUMNS, type BoardViewport, type ScreenSettings } from '@/lib/screen-settings';
 import styles from './TournamentScreen.module.css';
@@ -17,7 +17,6 @@ export function TournamentScreenSettings({ tournamentId, settings, defaults, cou
   token?: string;
   onChange: (settings: ScreenSettings) => void;
   onSaved: (settings: ScreenSettings) => void;
-  /** Used when the server refuses to store the layout for this tournament. */
   onSavedLocally: (settings: ScreenSettings) => void;
   onClose: () => void;
 }) {
@@ -30,10 +29,14 @@ export function TournamentScreenSettings({ tournamentId, settings, defaults, cou
     setSaving(true);
     setFeedback(null);
     try {
-      if (token) await apiFetch('/tournaments/' + encodeURIComponent(tournamentId) + '/screen-settings', {
-        token, method: 'PATCH', body: JSON.stringify(settings), redirectOnForbidden: false,
-      });
-      onSaved(settings);
+      if (token) {
+        const saved = await apiFetch<{ settings: ScreenSettings }>('/tournaments/' + encodeURIComponent(tournamentId) + '/screen-settings', {
+          token, method: 'PATCH', body: JSON.stringify(settings), redirectOnForbidden: false,
+        });
+        onSaved(saved.settings);
+      } else {
+        onSavedLocally(settings);
+      }
       setFeedback({ error: false, text: token ? '已保存为赛事设置' : '已保存在当前浏览器' });
     } catch (reason) {
       const status = (reason as { status?: number } | null)?.status;
@@ -64,8 +67,11 @@ export function TournamentScreenSettings({ tournamentId, settings, defaults, cou
         <h2>大屏设置</h2>
         <button type="button" onClick={onClose} disabled={saving} aria-label="关闭大屏设置">×</button>
       </div>
-      <p className={styles.settingsHint}>调整立即预览，关闭时放弃未保存的修改。场地再多也不会翻页或裁剪：全部场地始终同屏显示，超出时整块比分板自动缩小。</p>
+      <p className={styles.settingsHint}>调整立即预览，关闭时放弃未保存的修改。比分板会自动缩放，让显示的场地同屏呈现。</p>
       <Form layout="vertical" disabled={saving}>
+        <Form.Item label="隐藏空场地" extra="开启后，只显示有进行中或待开始比赛的场地。">
+          <Switch aria-label="隐藏空场地" checked={settings.hideEmptyCourts ?? true} onChange={(hideEmptyCourts) => { onChange({ ...settings, hideEmptyCourts }); setFeedback(null); }} />
+        </Form.Item>
         <div className={styles.settingsColumns}>
           <Form.Item label="每行最多场地数" extra="上限值：屏幕在不超过该值的前提下自动选择最清晰的排列。">
             <InputNumber aria-label="每行最多场地数" min={1} max={8} precision={0} value={settings.columns} onChange={(value) => update('columns', value)} style={{ width: '100%' }} />
@@ -102,16 +108,16 @@ export function TournamentScreenSettings({ tournamentId, settings, defaults, cou
         </Form.Item>
         <Form.Item label="卡片内字体大小（%）">
           <div className={styles.settingsSlider}>
-            <Slider min={50} max={200} value={screenCardFontScale(courtCount, settings)} onChange={(value) => update('cardFontScale', value)} />
-            <InputNumber aria-label="卡片内字体大小" min={50} max={200} precision={0} value={screenCardFontScale(courtCount, settings)} onChange={(value) => update('cardFontScale', value)} />
+            <Slider min={50} max={200} value={screenCardFontScale(settings)} onChange={(value) => update('cardFontScale', value)} />
+            <InputNumber aria-label="卡片内字体大小" min={50} max={200} precision={0} value={screenCardFontScale(settings)} onChange={(value) => update('cardFontScale', value)} />
           </div>
         </Form.Item>
       </Form>
       {suggestWider && <div className={styles.settingsSuggestion}>
         <span>当前屏幕每行最多可放宽到 {widest.columns} 块，画面可再放大约 {gain}%。</span>
-        <Button size="small" disabled={saving} onClick={() => { onChange({ ...settings, columns: widest.columns, rows: widest.rows }); setFeedback(null); }}>用建议值</Button>
+        <Button size="small" disabled={saving} onClick={() => { onChange({ ...settings, columns: widest.columns, rows: Math.min(widest.rows, MAX_SCREEN_COLUMNS) }); setFeedback(null); }}>用建议值</Button>
       </div>}
-      <p className={styles.settingsHint}>共 {courtCount} 块场地 · 自动排列 {layout.columns} 列 × {layout.rows} 行{fitPercent !== null && <> · 当前缩放 {fitPercent}%</>}。卡片宽高固定，内部字体单独调节；文字较多时自动缩小内容避免越界。</p>
+      {courtCount > 0 && <p className={styles.settingsHint}>当前显示 {courtCount} 块场地 · 自动排列 {layout.columns} 列 × {layout.rows} 行{fitPercent !== null && <> · 当前缩放 {fitPercent}%</>}。卡片宽高固定，内部字体单独调节；文字较多时自动缩小内容避免越界。</p>}
       {crowded && <Alert type="warning" title={`场地较多，比分板已自动缩放到 ${fitPercent}%，以保证全部 ${courtCount} 块场地同屏显示。可放宽“每行最多场地数”，或调小“赛事名称字号”为场地留出更多高度。`} style={{ marginBottom: 12 }} />}
       {feedback && <Alert type={feedback.error ? 'error' : 'success'} title={feedback.text} style={{ marginBottom: 12 }} />}
       <Space>

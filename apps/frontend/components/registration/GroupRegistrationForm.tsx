@@ -4,11 +4,22 @@ import { useState } from 'react';
 import { useSession } from 'next-auth/react';
 import { Alert, Button, Card, Checkbox, Form, Input, InputNumber, Select, Space, Tag, Typography, type FormInstance } from 'antd';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
+import { hasRegistrationFee, registrationPaymentIntentKey, registrationPaymentPage } from '@/lib/payments';
+import { existingRegistrationPaymentPage } from '@/lib/registration-payment';
 import { ageForRule, birthFromIdentity, cnDate, genderConflicts, identityPreview, reportedAgeError, type RegistrationGroupInfo } from '@/lib/registration-groups';
 
 type Person = { name: string; gender?: string; identityNumber?: string; contact: string; school?: string; studentId?: string; college?: string; majorGrade?: string; age?: number | null; shirtSize?: string };
 type Values = Person & { guestEmail?: string; partners?: Record<string, Person> };
+
+function rememberPaymentIntent(competitionId: string, groupId: string) {
+  try {
+    sessionStorage.setItem(registrationPaymentIntentKey(competitionId, groupId), String(Date.now()));
+  } catch {
+    // The payment page still works when storage is unavailable.
+  }
+}
 /** 一个赛事一个报名码：扫码后先选组别，再填该组的报名表。 */
 export function GroupPicker({ groups, onPick }: {
   groups: Array<{ groupId: string; groupName: string; ageRuleLabel: string; events: Array<{ id: string; label: string }>; remaining?: number | null }>;
@@ -47,6 +58,7 @@ function capacityText(event: { isDouble: boolean; remaining?: number | null }) {
 
 export default function GroupRegistrationForm({ info, registrationCode, onBack }: { info: RegistrationGroupInfo; registrationCode: string; onBack?: () => void }) {
   const { data: session } = useSession();
+  const router = useRouter();
   const [form] = Form.useForm<Values>();
   const [events, setEvents] = useState<string[]>([]);
   const [error, setError] = useState('');
@@ -61,6 +73,7 @@ export default function GroupRegistrationForm({ info, registrationCode, onBack }
   const skipReview = info.needsRegistrationReview === false;
   // 性别和所选项目对不上（如女生报男单、混双两人同性），填写时就提示，改对之前不能提交。
   const selectedEvents = info.events.filter((event) => events.includes(event.id));
+  const hasFee = hasRegistrationFee(info.payment, selectedEvents);
   const conflicts = genderConflicts(selectedEvents, ownGender,
     Object.fromEntries(selectedEvents.map((event) => [event.id, partnerValues?.[event.id]?.gender])));
   const conflictMessages = [...conflicts.own, ...Object.values(conflicts.partner)];
@@ -110,8 +123,8 @@ export default function GroupRegistrationForm({ info, registrationCode, onBack }
     if (!events.length) { setError('请至少选择一个项目'); return; }
     if (conflictMessages.length) { setError(conflictMessages.join('；')); return; }
     setBusy(true); setError('');
+    const token = session?.user?.accessToken;
     try {
-      const token = session?.user?.accessToken;
       const response = await apiFetch<NonNullable<typeof result>>(`/competitions/${info.tournamentId}/${token ? 'register' : 'public-register'}`, {
         method: 'POST', token, redirectOnForbidden: false,
         body: JSON.stringify({ ...values, partners: undefined, age: values.age ?? undefined, shirtSize: values.shirtSize?.trim() || undefined, groupId: info.groupId, registrationCode,
@@ -123,8 +136,28 @@ export default function GroupRegistrationForm({ info, registrationCode, onBack }
           }; }),
         }),
       });
+      const paymentPage = registrationPaymentPage({ competitionId: info.tournamentId, groupId: info.groupId,
+        guestToken: response.guestToken, status: response.registration.status, hasFee });
+      if (paymentPage && (response.guestToken || token)) {
+        // 单人单项目且已审核通过：缴费页直接展开支付宝缴费，游客与登录用户一致。
+        if (response.registration.status === 'approved' && maxEvents === 1 && selectedEvents.length === 1) {
+          rememberPaymentIntent(info.tournamentId, info.groupId);
+        }
+        router.replace(paymentPage);
+        return;
+      }
       setResult(response); form.resetFields();
-    } catch (e) { setError(e instanceof Error ? e.message : '提交失败'); }
+    } catch (e) {
+      if ((e as { status?: number } | null)?.status === 409) {
+        const paymentPage = await existingRegistrationPaymentPage({ competitionId: info.tournamentId,
+          groupId: info.groupId, token, name: values.name, contact: values.contact });
+        if (paymentPage) {
+          router.replace(paymentPage);
+          return;
+        }
+      }
+      setError(e instanceof Error ? e.message : '提交失败');
+    }
     finally { setBusy(false); }
   }
 
@@ -142,7 +175,9 @@ export default function GroupRegistrationForm({ info, registrationCode, onBack }
       {personFields()}
       {fields.email !== 'hidden' && <Form.Item name="guestEmail" label={`邮箱${fields.email === 'optional' ? '（选填）' : ''}`} extra="邮箱用于接收报名成功、审核通过等邮件提醒。" rules={[{ required: fields.email === 'required' }, { type: 'email', message: '邮箱格式有误' }]}><Input type="email" /></Form.Item>}
       {info.events.filter(e => events.includes(e.id) && e.isDouble).map(event => <Card key={event.id} size="small" title={`${event.label} · 搭档资料`} style={{ marginBottom: 16 }}>{personFields(event.id)}</Card>)}
-      <Button type="primary" htmlType="submit" size="large" block loading={busy} disabled={info.registrationOpen === false}>提交报名</Button>
+      <Button type="primary" htmlType="submit" size="large" block loading={busy} disabled={info.registrationOpen === false}>
+        {hasFee ? '提交报名并前往缴费' : '提交报名'}
+      </Button>
     </Form>
   </Card>;
 }

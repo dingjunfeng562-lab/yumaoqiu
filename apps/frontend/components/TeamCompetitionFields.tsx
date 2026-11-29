@@ -25,6 +25,7 @@ export const TEAM_FORMAT_OPTIONS = [
   { value: 'GROUP_PLUS_KNOCKOUT', label: '小组赛 + 淘汰赛' },
   { value: 'SINGLE_ELIMINATION', label: '单淘汰赛（兼容）' },
   { value: 'ROUND_ROBIN', label: '小组赛（单组循环）' },
+  { value: 'CHASE', label: '追分赛（累计分）' },
 ];
 export const teamFormatLabel = (format?: string) => TEAM_FORMAT_OPTIONS.find(option => option.value === format)?.label ?? '单淘汰赛（兼容）';
 export const TEAM_THIRD_PLACE_OPTIONS = [
@@ -32,18 +33,26 @@ export const TEAM_THIRD_PLACE_OPTIONS = [
   { value: 'SHARED', label: '不打季军赛，两队并列第三' },
   { value: 'PLAYOFF', label: '加赛季军赛' },
 ];
-const hasKnockout = (format?: string) => format === 'SINGLE_ELIMINATION' || format === 'GROUP_PLUS_KNOCKOUT';
-export const teamFormatPayload = (values: { format?: string; groupCount?: number; advancePerGroup?: number; thirdPlaceMode?: string }) => ({
+const hasKnockout = (format?: string) => format === 'SINGLE_ELIMINATION' || format === 'GROUP_PLUS_KNOCKOUT' || format === 'CHASE';
+const isGroupKnockout = (format?: string) => format === 'GROUP_PLUS_KNOCKOUT' || format === 'CHASE';
+export const teamFormatPayload = (values: { format?: string; groupCount?: number; advancePerGroup?: number; thirdPlaceMode?: string; chaseTarget?: number; chaseBreakpoints?: string; chaseDeuce?: boolean; chaseGames?: number }) => ({
   format: values.format ?? 'SINGLE_ELIMINATION',
   groupCount: values.format === 'SINGLE_ELIMINATION' ? null : values.format === 'ROUND_ROBIN' ? 1 : values.groupCount ?? 1,
-  advancePerGroup: values.format === 'GROUP_PLUS_KNOCKOUT' ? values.advancePerGroup ?? 2 : null,
+  advancePerGroup: values.format === 'GROUP_PLUS_KNOCKOUT' || values.format === 'CHASE' ? values.advancePerGroup ?? 2 : null,
   thirdPlaceMode: values.thirdPlaceMode ?? 'BY_RECORD',
+  chaseConfig: values.format === 'CHASE' ? {
+    target: values.chaseTarget ?? 55,
+    breakpoints: (values.chaseBreakpoints ?? '').split(/[，,\s]+/).map((item) => Number(item)).filter((item) => Number.isFinite(item) && item > 0),
+    deuce: values.chaseDeuce === true,
+    gamesToWin: values.chaseGames ?? 2,
+  } : null,
 });
 export const teamDefaults = {
   maxPlayerAppearances: 2, playAllMatches: false, winThreshold: 3, isPublished: false,
   scoringRule: 'TWENTYONE_BO3', scoringMode: 'CAPPED_30',
   format: 'GROUP_ROUND_ROBIN', groupCount: 1, advancePerGroup: 2, thirdPlaceMode: 'BY_RECORD',
   items: TEAM_EVENT_OPTIONS.map(item => ({ eventType: item.value })),
+  chaseTarget: 55, chaseBreakpoints: '11,22,33,44', chaseDeuce: false, chaseGames: 2,
 };
 
 export default function TeamCompetitionFields({ formatLocked = false }: { formatLocked?: boolean }) {
@@ -54,10 +63,27 @@ export default function TeamCompetitionFields({ formatLocked = false }: { format
     {/* 团体赛不单独起名：挂在组别下，名称自动取「组别名团体赛」，组别改名时一起改。 */}
     <Form.Item name="format" label="赛制" rules={[{ required: true }]}><Select disabled={formatLocked} options={TEAM_FORMAT_OPTIONS} onChange={value => { if (value === 'ROUND_ROBIN') form.setFieldsValue({ groupCount: 1, advancePerGroup: null }); }} /></Form.Item>
     {format === 'ROUND_ROBIN' && <Alert showIcon type="info" style={{ marginBottom: 16 }} title="全部团体同组，每两队交手一次" description="全部对阵打完即结束比赛，依次比较胜场、胜次、净胜分，再比较两队相互胜负。胜次为正式子项获胜数；净胜分为正式子项每局得分减失分的合计，补打不计入。6 队共 5 轮、15 场团体对阵，每轮最多使用 3 片场地。" />}
+    {format === 'CHASE' && <>
+      <Alert showIcon type="info" style={{ marginBottom: 16 }} title="追分赛：累计分制" description="局内双方累计得分不清零，任一方先到下一个节点时双方换人；先到目标分的一方赢下本局，赢够局数赢下本场。" />
+      <Space wrap size={16}>
+        <Form.Item name="chaseTarget" label="目标分" rules={[{ required: true }]}>
+          <InputNumber min={5} max={199} precision={0} />
+        </Form.Item>
+        <Form.Item name="chaseBreakpoints" label="换人节点" extra="逗号分隔，如 11,22,33,44；个数应为项目数减 1">
+          <Input style={{ width: 220 }} />
+        </Form.Item>
+        <Form.Item name="chaseGames" label="几局几胜" rules={[{ required: true }]}>
+          <InputNumber min={1} max={5} precision={0} />
+        </Form.Item>
+        <Form.Item name="chaseDeuce" label="加分（净胜 2 分）" valuePropName="checked">
+          <Switch checkedChildren="加分" unCheckedChildren="不加分" />
+        </Form.Item>
+      </Space>
+    </>}
     {format !== 'SINGLE_ELIMINATION' && <Form.Item name="groupCount" label="小组数量" rules={[{ required: format !== 'ROUND_ROBIN', message: '请填写小组数量' }]} extra={format === 'ROUND_ROBIN' ? '单组循环固定为 1 组。' : '填 1 为单组循环，填 2 或以上为多组循环；每组至少 2 支队伍。'}>
       <InputNumber disabled={formatLocked || format === 'ROUND_ROBIN'} min={1} precision={0} />
     </Form.Item>}
-    {format === 'GROUP_PLUS_KNOCKOUT' && <Form.Item name="advancePerGroup" label="每组晋级队数" rules={[{ required: true, message: '请填写晋级队数' }]} extra="晋级队数不能超过最小小组队数，总晋级队数至少为 2。淘汰赛中小组第一优先轮空，同组队伍尽量分在不同半区、晚相遇。">
+    {isGroupKnockout(format) && <Form.Item name="advancePerGroup" label="每组晋级队数" rules={[{ required: true, message: '请填写晋级队数' }]} extra="晋级队数不能超过最小小组队数，总晋级队数至少为 2。淘汰赛中小组第一优先轮空，同组队伍尽量分在不同半区、晚相遇。">
       <InputNumber disabled={formatLocked} min={1} precision={0} />
     </Form.Item>}
     {hasKnockout(format) && <Form.Item name="thirdPlaceMode" label="第三名" extra="加赛季军赛时，两场半决赛的负者再打一场团体对阵决出三、四名；须 4 队及以上进入淘汰赛。淘汰赛对阵生成后不能再增加或取消季军赛，另外两项随时可改。">

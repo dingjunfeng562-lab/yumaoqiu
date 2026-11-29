@@ -41,6 +41,32 @@ export type PaymentGroupView = {
   items: PaymentItemView[];
 };
 
+export function registrationPaymentIntentKey(competitionId: string, groupId: string) {
+  return `registration-payment:${competitionId}:${groupId}`;
+}
+
+export function hasRegistrationFee(
+  payment: { singlesFee: number; doublesFee: number } | null | undefined,
+  selectedEvents: readonly { isDouble: boolean }[],
+) {
+  return !!payment && selectedEvents.some(({ isDouble }) => (isDouble ? payment.doublesFee : payment.singlesFee) > 0);
+}
+
+export function registrationPaymentPage({ competitionId, groupId, guestToken, status, hasFee }: {
+  competitionId: string;
+  groupId?: string | null;
+  guestToken?: string | null;
+  status?: string;
+  hasFee: boolean;
+}) {
+  if (!hasFee || (status !== 'approved' && status !== 'pending')) return null;
+  const search = new URLSearchParams();
+  if (groupId) search.set('group', groupId);
+  if (guestToken) search.set('token', guestToken);
+  const path = `/competitions/${encodeURIComponent(competitionId)}/payment`;
+  return search.size ? `${path}?${search}` : path;
+}
+
 /** 金额以分存储，展示为元。 */
 export function yuan(fen: number | null | undefined) {
   const value = (fen ?? 0) / 100;

@@ -8,6 +8,7 @@ import type {
 } from '@/components/bracket/KnockoutBracket';
 import {
   isByeMatch,
+  sideFor,
   normalizeStatus,
   orderFinalPair,
   parseGames,
@@ -16,6 +17,7 @@ import {
   roundTitle,
   type ParsedGame,
 } from '@/lib/match-display';
+import { compactGroupRankLabel } from '@/lib/second-stage-ranking';
 import { matchesSearch } from '@/lib/search-text';
 import { useLiveBrackets } from '@/lib/use-live-brackets';
 import { HighlightText, SearchBox, replaceSearchParam } from './SearchBox';
@@ -64,9 +66,17 @@ type BoardMatch = {
   courtSeq: number | null;
   /** 待开始：同一场地前面还有几场（正在打的 + 排在前面还没打的） */
   ahead: number | null;
+  /** 是否是本场地当天的第一场 */
+  firstOfDay: boolean;
 };
 
 const NO_VENUE = '待排场地';
+
+function withPlaceholder(view: SideView, label: string | null): SideView {
+  if (!label) return view;
+  if (!view.placeholder && view.name && view.name !== '待定') return view;
+  return { ...view, name: label, members: [label] };
+}
 
 function sideView(participant: BracketParticipant | null, winner: boolean): SideView {
   const placeholder = !participant || Boolean(participant.isBye);
@@ -106,6 +116,19 @@ function participantLookup(bracket: KnockoutBracketData) {
   return (id?: string | null) => (id ? lookup.get(id) ?? null : null);
 }
 
+// 小组赛没打完时，淘汰赛签位显示骨架占位名（如「1组第1名」），而不是「待定」。
+function skeletonLabel(bracket: KnockoutBracketData, match: BracketMatch, side: 1 | 2): string | null {
+  const skeleton = bracket.knockoutSkeleton;
+  if (!skeleton?.matches?.length) return null;
+  const row = skeleton.matches.find((item) => item.roundNo === match.roundNo && item.matchNo === match.matchNo);
+  if (!row) return null;
+  const id = side === 1 ? row.side1Id : row.side2Id;
+  if (!id) return null;
+  const participant = skeleton.participants.find((item) => item.id === id);
+  if (!participant) return '待定';
+  return participant.isBye ? '轮空' : compactGroupRankLabel(participant.name);
+}
+
 function bracketMatchView(
   bracket: KnockoutBracketData,
   match: BracketMatch,
@@ -113,7 +136,15 @@ function bracketMatchView(
   findSide: (id?: string | null) => BracketParticipant | null,
 ): BoardMatch | null {
   const status = normalizeStatus(String(match.status));
-  if (status === 'CANCELLED' || isByeMatch(bracket, match)) return null;
+  // 轮空（有一方是「轮空」占位、或只有一方缺失）不直播；
+  // 但「双方都还没定」的淘汰赛（等前几轮结果）要显示成待定场次。
+  const side1 = sideFor(bracket, match.side1Id);
+  const side2 = sideFor(bracket, match.side2Id);
+  // 只有「真轮空」才不直播：签位本身是轮空占位。对手只是还没产生（小组赛未打完）
+  // 时仍要显示这场，另一边写占位名。
+  // 轮空、待定都照常显示：轮空写「轮空」，还没产生的对手写占位名/待定。
+  if (status === 'CANCELLED') return null;
+  void isByeMatch;
   const forfeit = Boolean(match.forfeitedSide);
   const decided = Boolean(match.winnerSide || match.winnerId);
   const sourceText =
@@ -129,8 +160,8 @@ function bracketMatchView(
     matchNo: match.matchNo,
     status,
     paused: Boolean(match.matchPaused),
-    side1: sideView(findSide(match.side1Id), match.winnerSide === 1 || (!!match.winnerId && match.winnerId === match.side1Id)),
-    side2: sideView(findSide(match.side2Id), match.winnerSide === 2 || (!!match.winnerId && match.winnerId === match.side2Id)),
+    side1: withPlaceholder(sideView(findSide(match.side1Id), match.winnerSide === 1 || (!!match.winnerId && match.winnerId === match.side1Id)), skeletonLabel(bracket, match, 1)),
+    side2: withPlaceholder(sideView(findSide(match.side2Id), match.winnerSide === 2 || (!!match.winnerId && match.winnerId === match.side2Id)), skeletonLabel(bracket, match, 2)),
     venue,
     scheduledAt: match.scheduledAt ?? null,
     startedAt: match.startedAt ?? null,
@@ -140,6 +171,7 @@ function bracketMatchView(
     secondStage: false,
     courtSeq: null,
     ahead: null,
+    firstOfDay: false,
   };
 }
 
@@ -183,6 +215,7 @@ function secondStageViews(bracket: KnockoutBracketData, eventLabel: string): Boa
       secondStage: true,
       courtSeq: null,
       ahead: null,
+    firstOfDay: false,
     }];
   });
 }
@@ -220,8 +253,12 @@ function assignCourtQueue(matches: BoardMatch[]) {
   for (const list of courts.values()) {
     list.sort(compareCourtOrder);
     let waiting = list.filter((match) => match.status === 'LIVE').length;
+    let prevDay = '';
     list.forEach((match, index) => {
+      const day = match.scheduledAt ? match.scheduledAt.slice(0, 10) : '';
       match.courtSeq = index + 1;
+      match.firstOfDay = index === 0 || day !== prevDay;
+      prevDay = day;
       if (match.status !== 'PENDING') return;
       match.ahead = waiting;
       waiting += 1;
@@ -598,6 +635,8 @@ function MatchCard({ match, keyword, focusLabel }: { match: BoardMatch; keyword:
 
 function QueueBanner({ match }: { match: BoardMatch }) {
   if (match.status !== 'PENDING' || !match.venue || match.ahead === null) return null;
+  // 排队还早的场次不提示，免得「前面还有 30 场」这种信息干扰候场判断。
+  if (match.ahead > 5) return null;
   if (match.ahead > 0) {
     return (
       <p className="flex items-start gap-2 bg-orange-500 px-4 py-2.5 text-[13px] font-black leading-5 text-white">
@@ -611,7 +650,7 @@ function QueueBanner({ match }: { match: BoardMatch }) {
   return (
     <p className="flex items-start gap-2 border-b border-emerald-100 bg-emerald-50 px-4 py-2.5 text-[13px] font-black leading-5 text-emerald-700">
       <span aria-hidden>●</span>
-      <span>本场是 {match.venue} 的下一场，请尽快检录候场。</span>
+      <span>本场是 {match.venue} 的{match.firstOfDay ? '第一场' : '下一场'}，请尽快检录候场。</span>
     </p>
   );
 }

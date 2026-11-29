@@ -256,14 +256,14 @@ function TeamCompetitionCard({ competition }: { competition: TeamBoardCompetitio
                 key={group.id}
                 group={group}
                 encounters={groupEncounters.filter((encounter) => encounter.groupId === group.id)}
-                showAdvanced={competition.format === 'GROUP_PLUS_KNOCKOUT'}
+                showAdvanced={(competition.format === 'GROUP_PLUS_KNOCKOUT' || competition.format === 'CHASE')}
                 singleGroup={competition.groups.length === 1}
               />
             ))}
             <p className="px-1 text-[11px] font-medium leading-5 text-slate-400">
               积分榜依次比较胜场（赢下的团体对阵数）、胜次（正式子项获胜数）、净胜分（正式子项逐局得分减失分）；仍相同时比较同分队之间的相互战绩，再比较负次。
               {competition.playAllMatches ? '胜负确定后补打的子项只保留比分，不计入积分。' : ''}
-              {competition.format === 'GROUP_PLUS_KNOCKOUT' && competition.advancePerGroup ? `每组前 ${competition.advancePerGroup} 名进入淘汰赛。` : ''}
+              {(competition.format === 'GROUP_PLUS_KNOCKOUT' || competition.format === 'CHASE') && competition.advancePerGroup ? `每组前 ${competition.advancePerGroup} 名进入淘汰赛。` : ''}
             </p>
           </>
         ) : (

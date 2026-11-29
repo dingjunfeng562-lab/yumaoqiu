@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { PortalFeaturePage } from '@/components/home/PortalFeaturePage';
 import { LiveMatchBoard } from '@/components/competitions/LiveMatchBoard';
+import { ChaseLiveBoard } from '@/components/competitions/ChaseLiveBoard';
 import { TournamentSwitcher } from '@/components/competitions/TournamentSwitcher';
 import { API_BASE } from '@/components/competitions/types';
 import type { KnockoutBracketData } from '@/components/bracket/KnockoutBracket';
@@ -62,6 +63,7 @@ export default async function CompetitionLivePage({
         initialBrackets={brackets.filter((bracket) => bracket.tournamentId === competition.id)}
         initialPlayer={typeof player === 'string' ? player : ''}
       />
+      <ChaseLiveBoard tournamentId={competition.id} />
     </PortalFeaturePage>
   );
 }

@@ -66,12 +66,15 @@ import {
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
 
 type Tournament = { id: string; name: string };
+type CollectionMethod = 'MANUAL' | 'ONLINE';
 
 type Setting = {
   entrantType: EntrantType;
   groupId?: string | null;
   groupLabel?: string;
   enabled: boolean;
+  collectionMethod?: CollectionMethod;
+  onlineAvailable?: boolean;
   singlesFee: number;
   doublesFee: number;
   teamFee: number;
@@ -97,8 +100,12 @@ type Row = {
   paidAmount: number | null;
   paidAt: string | null;
   paymentNote: string | null;
+  paymentSource?: 'ALIPAY' | 'OPCPAY_QUOTA' | null;
   confirmedByName: string | null;
 };
+
+type OnlineReview = { id: string; registrationId: string; reviewReason: string; tradeNo: string | null };
+type OnlineNotices = { active: boolean; receipts: { id: string }[]; reviews: OnlineReview[] };
 
 type Summary = {
   entrantType: EntrantType;
@@ -167,12 +174,12 @@ function logChangeText(row: PaymentLog) {
 
 /** 已缴费但金额与当前应缴不同（改了组别、项目或收费标准），提示差额由管理员处理。 */
 function paidDifference(row: Row) {
-  if (row.paymentStatus !== 'PAID' || row.paidAmount == null || row.paidAmount === row.amountDue) return null;
+  if (row.paymentStatus !== 'PAID' || row.paymentSource === 'OPCPAY_QUOTA' || row.paidAmount == null || row.paidAmount === row.amountDue) return null;
   const diff = row.amountDue - row.paidAmount;
   return diff > 0 ? `少缴 ${yuan(diff)}` : `多缴 ${yuan(-diff)}`;
 }
 
-type SettingForm = { enabled: boolean; singles: number; doubles: number; team: number; instructions?: string };
+type SettingForm = { enabled: boolean; collectionMethod: CollectionMethod; singles: number; doubles: number; team: number; instructions?: string };
 
 const rowKey = (row: Row) => `${row.kind}:${row.id}`;
 
@@ -182,7 +189,7 @@ export default function AdminPaymentsPage() {
   const access = useCurrentAccess();
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [competitionId, setCompetitionId] = useState('');
-  const [entrantType, setEntrantType] = useState<string>('SCHOOL');
+  const [selectedEntrantType, setEntrantType] = useState<string>('SCHOOL');
   const [overview, setOverview] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(false);
   const [savingSetting, setSavingSetting] = useState(false);
@@ -232,6 +239,44 @@ export default function AdminPaymentsPage() {
     }
   }, [token, competitionId]);
 
+  const [onlineReviews, setOnlineReviews] = useState<OnlineReview[]>([]);
+  useEffect(() => {
+    if (!token || !competitionId || !isAdmin) return;
+    const request = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let seen: Set<string> | undefined;
+    let needsRefresh = false;
+    const path = `/admin/competitions/${encodeURIComponent(competitionId)}/payments`;
+    const options = { token, cache: 'no-store' as const, signal: request.signal };
+    async function check() {
+      try {
+        const updates = await apiFetch<OnlineNotices>(`${path}/online-notices`, options);
+        if (request.signal.aborted || !updates.active) return;
+        setOnlineReviews(updates.reviews);
+        const latest = new Set(updates.receipts.map((receipt) => receipt.id));
+        const added = seen ? [...latest].filter((id) => !seen?.has(id)).length : 0;
+        if (!seen || added) needsRefresh = true;
+        seen = latest;
+        if (added) message.success(`缴费成功 · ${added} 项`);
+        if (needsRefresh) {
+          const fresh = await apiFetch<Overview>(path, options);
+          if (request.signal.aborted) return;
+          if (fresh.competition.id === competitionId) {
+            setOverview((current) => current?.competition.id === fresh.competition.id
+              ? { ...current, rows: fresh.rows, summary: fresh.summary }
+              : current ?? fresh);
+          }
+          needsRefresh = false;
+        }
+      } catch {
+        // Keep the current overview during transient background failures.
+      }
+      if (!request.signal.aborted) timer = setTimeout(() => void check(), 15_000);
+    }
+    void check();
+    return () => { request.abort(); clearTimeout(timer); };
+  }, [competitionId, isAdmin, token]);
+
   useEffect(() => {
     let cancelled = false;
     void Promise.resolve().then(() => (cancelled ? undefined : loadOverview()));
@@ -243,6 +288,7 @@ export default function AdminPaymentsPage() {
   function changeCompetition(id: string) {
     setCompetitionId(id);
     setOverview(null);
+    setOnlineReviews([]);
     setSelectedKeys([]);
     setDeadlineDraft(undefined);
   }
@@ -259,11 +305,10 @@ export default function AdminPaymentsPage() {
     setSelectedKeys([]);
   }
 
-  useEffect(() => {
-    if (overview?.settings.length && !overview.settings.some(s => (s.groupId ?? s.entrantType) === entrantType)) setEntrantType(overview.settings[0].groupId ?? overview.settings[0].entrantType);
-  }, [overview, entrantType]);
-  const groupLabel = overview?.settings.find(s => (s.groupId ?? s.entrantType) === entrantType)?.groupLabel ?? '当前组别';
-  const setting = overview?.settings.find((item) => (item.groupId ?? item.entrantType) === entrantType);
+  const setting = overview?.settings.find((item) => (item.groupId ?? item.entrantType) === selectedEntrantType)
+    ?? overview?.settings[0];
+  const entrantType = setting?.groupId ?? setting?.entrantType ?? selectedEntrantType;
+  const groupLabel = setting?.groupLabel ?? '当前组别';
   const summary = overview?.summary.find((item) => (item.groupId ?? item.entrantType) === entrantType);
   const editLocked = isEditDeadlinePassed(overview?.editDeadline);
   const savedDeadline = overview?.editDeadline ? dayjs(overview.editDeadline) : null;
@@ -273,6 +318,7 @@ export default function AdminPaymentsPage() {
     if (!setting) return;
     form.setFieldsValue({
       enabled: setting.enabled,
+      collectionMethod: setting.collectionMethod ?? 'MANUAL',
       singles: setting.singlesFee / 100,
       doubles: setting.doublesFee / 100,
       team: setting.teamFee / 100,
@@ -314,6 +360,7 @@ export default function AdminPaymentsPage() {
         method: 'PUT',
         body: JSON.stringify({
           enabled: values.enabled,
+          collectionMethod: values.collectionMethod,
           singlesFee: toFen(values.singles),
           doublesFee: toFen(values.doubles),
           teamFee: toFen(values.team),
@@ -602,6 +649,12 @@ export default function AdminPaymentsPage() {
               <Form.Item name="enabled" label="本组别收费" valuePropName="checked">
                 <Switch checkedChildren="收费" unCheckedChildren="不收费" />
               </Form.Item>
+              <Form.Item name="collectionMethod" label="缴费方式" extra={setting.onlineAvailable ? undefined : '本组尚未配置支付宝套餐。'}>
+                <Select style={{ width: 220 }} options={[
+                  { value: 'MANUAL', label: '手动缴费' },
+                  { value: 'ONLINE', label: '支付宝自动缴费', disabled: !setting.onlineAvailable },
+                ]} />
+              </Form.Item>
               <Space wrap size={16}>
                 <Form.Item name="singles" label="单打（元/人）" rules={[{ required: true, message: '请填写金额' }]}>
                   <InputNumber min={0} max={100000} precision={2} style={{ width: 160 }} />
@@ -780,13 +833,13 @@ export default function AdminPaymentsPage() {
                 width: 170,
                 render: (value: PaymentStatus, row) => (
                   <Space orientation="vertical" size={0}>
-                    <Tag color={STATUS_META[value].color}>{STATUS_META[value].label}{value === 'PAID' && row.paidAmount != null ? ` ${yuan(row.paidAmount)}` : ''}</Tag>
+                      <Tag color={STATUS_META[value].color}>{STATUS_META[value].label}{value === 'PAID' && row.paidAmount != null && row.paymentSource !== 'OPCPAY_QUOTA' ? ` ${yuan(row.paidAmount)}` : ''}</Tag>
                     {row.paidAt ? (
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         {dayjs(row.paidAt).format('MM/DD HH:mm')} {row.confirmedByName ?? ''}
                       </Typography.Text>
                     ) : null}
-                    {row.paymentNote ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>备注：{row.paymentNote}</Typography.Text> : null}
+                    {row.paymentNote ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.paymentSource ? row.paymentNote : `备注：${row.paymentNote}`}</Typography.Text> : null}
                   </Space>
                 ),
               },
@@ -797,6 +850,17 @@ export default function AdminPaymentsPage() {
       ) : competitionId ? null : (
         <Card><Empty description="请先创建赛事" /></Card>
       )}
+
+      {onlineReviews.length > 0 ? (
+        <Alert showIcon type="warning" title={`线上缴费待核对 · ${onlineReviews.length} 项`} description={(
+          <ul className="m-0 list-disc pl-5">
+            {onlineReviews.map((review) => {
+              const row = overview?.rows.find((item) => item.id === review.registrationId);
+              return <li key={review.id}>{row ? `${row.name} · ${row.itemName}` : review.registrationId} · {review.reviewReason}{review.tradeNo ? ` · ${review.tradeNo}` : ''}</li>;
+            })}
+          </ul>
+        )} />
+      ) : null}
 
       <Modal
         open={!!action}

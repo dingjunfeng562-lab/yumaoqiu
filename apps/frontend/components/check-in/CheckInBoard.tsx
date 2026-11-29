@@ -6,10 +6,13 @@ import { CheckCircleFilled, ExportOutlined, FullscreenOutlined, ReloadOutlined }
 import { io } from 'socket.io-client';
 import { apiFetch } from '@/lib/api';
 import { clock, dateKey, EVENT_LABELS, matchScore, matchState, type CheckInBoardData, type CheckInMatch } from './types';
+import { roundCn } from '@/lib/round';
 import styles from './check-in.module.css';
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
 const LEGEND = [['waiting', '未签到'], ['partial', '单方签到'], ['ready', '双方到齐'], ['live', '比赛中'], ['finished', '已结束'], ['forfeit', '弃权']];
+const roundLabelOf = (match: CheckInMatch) =>
+  match.roundNo === 0 ? (match.round ? `${match.round}组` : '小组赛') : roundCn(match.round || '');
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请重试';
 // 工作人员页收到推送 0.6 秒内刷新。观众页人多，每得一分一次的比分推送最多 5 秒刷新一次（线上出口带宽有限）；
 // 签到、晋级推送仍 0.6 秒内刷新。
@@ -35,6 +38,10 @@ function timeoutSignal(parent: AbortSignal | null, ms: number) {
 }
 
 export function CheckInBoard({ tournamentId, token, staff = false, canForfeit = false }: { tournamentId: string; token?: string; staff?: boolean; canForfeit?: boolean }) {
+  // 组别：公开对阵接口里每个项目带 groupLabel（如「小学生甲组」），签到卡片上要显示。
+  const [groupLabels, setGroupLabels] = useState<Record<string, string>>({});
+  // 打完的半天默认折叠，点标题展开。
+  const [openHalves, setOpenHalves] = useState<Record<string, boolean>>({});
   const [data, setData] = useState<CheckInBoardData | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -113,6 +120,23 @@ export function CheckInBoard({ tournamentId, token, staff = false, canForfeit = 
       if (request === seq.current && !abort.signal.aborted) setLoading(false);
     }
   }, [staff, token, tournamentId]);
+
+  useEffect(() => {
+    let alive = true;
+    // 组别取赛事详情里的 eventOptions（小学生甲组 / 初中组…），对阵接口给的只是项目名。
+    fetch(`${API}/competitions/${encodeURIComponent(tournamentId)}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (!alive || !payload?.eventOptions) return;
+        const map: Record<string, string> = {};
+        for (const option of payload.eventOptions as Array<{ id?: string; groupLabel?: string | null }>) {
+          if (option?.id && option?.groupLabel) map[option.id] = option.groupLabel;
+        }
+        setGroupLabels(map);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [tournamentId]);
 
   useEffect(() => {
     const initial = window.setTimeout(() => void refresh(), 0);
@@ -229,15 +253,24 @@ export function CheckInBoard({ tournamentId, token, staff = false, canForfeit = 
     const state = matchState(match);
     const content = <>
       <div className={styles.cardTop}><strong>{String(match.matchNo).padStart(3, '0')} · {EVENT_LABELS[match.eventType] ?? '比赛'}</strong><time>{match.scheduledAt ? clock(match.scheduledAt) : '时间待定'}</time></div>
-      <div className={styles.round} title={match.round}>{match.round || '待定轮次'}</div>
-      <div className={styles.player} title={`${match.side1.teamName ?? ''} ${match.side1.name}`}><span className={styles.sideMark}>甲</span>{match.side1.name}{match.side1.checkedAt && <CheckCircleFilled className={styles.check} />}</div>
-      <div className={styles.player} title={`${match.side2.teamName ?? ''} ${match.side2.name}`}><span className={styles.sideMark}>乙</span>{match.side2.name}{match.side2.checkedAt && <CheckCircleFilled className={styles.check} />}</div>
+      <div className={styles.round} title={`${groupLabels[match.eventId] ?? ''} ${match.round ?? ''}`}>
+        {groupLabels[match.eventId] ? `${groupLabels[match.eventId]} · ${roundLabelOf(match)}` : roundLabelOf(match)}
+      </div>
+      <div className={styles.player} title={`${match.side1.teamName ?? ''} ${match.side1.name}`}><span className={styles.sideMark}>甲</span><span className={styles.playerName}>{match.side1.name}</span>{match.side1.checkedAt && <CheckCircleFilled className={styles.check} />}</div>
+      <div className={styles.player} title={`${match.side2.teamName ?? ''} ${match.side2.name}`}><span className={styles.sideMark}>乙</span><span className={styles.playerName}>{match.side2.name}</span>{match.side2.checkedAt && <CheckCircleFilled className={styles.check} />}</div>
       <div className={styles.cardBottom}><span className={styles.badge}>{state.label}</span><strong>{matchScore(match)}</strong></div>
     </>;
     const props = { className: `${styles.card} ${styles[state.key]}`, 'data-match-id': match.id, 'data-state': state.key };
     return staff ? <button key={match.id} {...props} type="button" onClick={() => setSelectedId(match.id)} aria-label={`第${match.matchNo}场，${match.side1.name} 对 ${match.side2.name}，${state.label}，打开签到`}>{content}</button>
       : <article key={match.id} {...props}>{content}</article>;
   };
+
+  const renderCourts = (list: CheckInMatch[]) => (
+    <div className={styles.courts}>{venues.map((venue) => {
+      const courtMatches = list.filter((m) => (venue.id === 'UNASSIGNED' ? !m.venueId || !data?.venues.some((v) => v.id === m.venueId) : m.venueId === venue.id));
+      return <section key={venue.id} className={styles.court}><div className={styles.courtTitle}><strong>{venue.name}</strong><span>{courtMatches.length} 场</span></div><div className={styles.cards}>{courtMatches.map(renderCard)}{!courtMatches.length && <p className={styles.noMatches}>暂无比赛</p>}</div></section>;
+    })}</div>
+  );
 
   return <div ref={root} className={`${styles.root} ${staff ? styles.staff : styles.public}`} style={{ '--card-scale': scale / 100, '--court-count': Math.max(venues.length, 1) } as CSSProperties}>
     <header className={styles.header}>
@@ -261,17 +294,52 @@ export function CheckInBoard({ tournamentId, token, staff = false, canForfeit = 
     {error && <Alert type="warning" showIcon title={error} description={data ? '当前为上次同步的数据，正在重试。同步恢复前暂停签到操作。' : undefined} />}
     {staff && data && !data.tournament.publicAvailable && <Alert type="info" showIcon title="赛事尚未公开，当前仅工作人员可见。" />}
     <main className={styles.scroll} aria-label="按场地排列的比赛" tabIndex={0}>
-      {loading && !data ? <div className={styles.empty}><Spin description="正在加载赛程" /></div> : !sections.length ? <div className={styles.empty}><Empty description={error ? '暂无可用赛程' : '当前日期或筛选条件下没有比赛'} /></div> : sections.map(([day, matches]) => <section key={day} className={styles.day}>
-        <div className={styles.dayTitle}>{day === 'UNSCHEDULED' ? '时间待定' : day === today ? `今天 · ${day}` : day}<span>{matches.length} 场{day === 'UNSCHEDULED' ? ' · 安排时间后自动归入对应日期' : ''}</span></div>
-        <div className={styles.courts}>{venues.map((venue) => {
-          const courtMatches = matches.filter((m) => venue.id === 'UNASSIGNED' ? !m.venueId || !data?.venues.some((v) => v.id === m.venueId) : m.venueId === venue.id);
-          return <section key={venue.id} className={styles.court}><div className={styles.courtTitle}><strong>{venue.name}</strong><span>{courtMatches.length} 场</span></div><div className={styles.cards}>{courtMatches.map(renderCard)}{!courtMatches.length && <p className={styles.noMatches}>暂无比赛</p>}</div></section>;
-        })}</div>
-      </section>)}
+      {loading && !data ? <div className={styles.empty}><Spin description="正在加载赛程" /></div> : !sections.length ? <div className={styles.empty}><Empty description={error ? '暂无可用赛程' : '当前日期或筛选条件下没有比赛'} /></div> : sections.map(([day, matches]) => {
+        // 按上午（12:00 前）/下午拆开；整半天都打完的默认折叠，不再显示签到/未签到卡片。
+        const halves = [
+          { key: 'AM', label: '上午', list: matches.filter((m) => m.scheduledAt && Number(clock(m.scheduledAt).slice(0, 2)) < 12) },
+          { key: 'PM', label: '下午', list: matches.filter((m) => m.scheduledAt && Number(clock(m.scheduledAt).slice(0, 2)) >= 12) },
+          { key: 'NA', label: '时间待定', list: matches.filter((m) => !m.scheduledAt) },
+        ];
+        return <section key={day} className={styles.day}>
+          <div className={styles.dayTitle}>{day === 'UNSCHEDULED' ? '时间待定' : day === today ? `今天 · ${day}` : day}<span>{matches.length} 场{day === 'UNSCHEDULED' ? ' · 安排时间后自动归入对应日期' : ''}</span></div>
+          {halves.map((half) => {
+            if (!half.list.length) return null;
+            const finished = half.key !== 'NA' && half.list.every((m) => m.status === 'COMPLETED' || m.status === 'CANCELLED');
+            const key = `${day}-${half.key}`;
+            const open = openHalves[key] ?? !finished;
+            return <div key={half.key}>
+              {finished ? (
+                <button
+                  type="button"
+                  onClick={() => setOpenHalves((prev) => ({ ...prev, [key]: !open }))}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 8, width: '100%', margin: '4px 0 8px',
+                    padding: '8px 12px', borderRadius: 8, border: '1px solid #e6ebf2', background: '#f3f6fa',
+                    color: '#4b5565', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                  }}
+                >
+                  <span style={{ color: '#1f4fd8' }}>{open ? '▾' : '▸'}</span>
+                  {half.label} · 已全部结束 · {half.list.length} 场
+                  <span style={{ marginLeft: 'auto', fontWeight: 400, color: '#6b7487' }}>{open ? '收起' : '展开'}</span>
+                </button>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '4px 0 8px' }}>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: '#03205c' }}>{half.label}</span>
+                  <span style={{ fontSize: 12, color: '#6b7487' }}>
+                    {half.list.filter((m) => m.status === 'COMPLETED' || m.status === 'CANCELLED').length}/{half.list.length} 场已结束
+                  </span>
+                </div>
+              )}
+              {open ? renderCourts(half.list) : null}
+            </div>;
+          })}
+        </section>;
+      })}
     </main>
     {staff && <Drawer title={selected ? `第 ${selected.matchNo} 场 · 签到管理` : '比赛已变更'} open={!!selectedId} onClose={() => { if (!saving) setSelectedId(null); }} size={460} getContainer={() => root.current ?? document.body}>
       {!selected ? <Empty description="该场比赛已被删除或重新编排，请关闭后重新选择" /> : <>
-        <p>{EVENT_LABELS[selected.eventType]} · {selected.round}</p>
+        <p>{groupLabels[selected.eventId] ? `${groupLabels[selected.eventId]} · ` : ''}{EVENT_LABELS[selected.eventType]} · {roundLabelOf(selected)}</p>
         <p>{selected.scheduledAt ? `${dateKey(selected.scheduledAt)} ${clock(selected.scheduledAt)}` : '时间待定'} · {data?.venues.find((v) => v.id === selected.venueId)?.name ?? '待分配场地'}</p>
         <Alert showIcon type={selected.canCheckIn ? 'info' : 'warning'} title={matchState(selected).label} description={!selected.canCheckIn ? '仅双方选手已确定且尚未开赛的场次可以办理签到。' : undefined} />
         {([1, 2] as const).map((side) => {

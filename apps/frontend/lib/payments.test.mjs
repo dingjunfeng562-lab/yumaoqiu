@@ -1,7 +1,26 @@
 // 缴费管理的排序和名单导出单测：cd apps/frontend && pnpm test（需要 Node 23.6+，可以直接 import .ts）
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isSettled, isUnpaidDue, paymentListSheet, paymentSortRank, sortPaymentRows } from './payments.ts';
+import { hasRegistrationFee, isSettled, isUnpaidDue, paymentListSheet, paymentSortRank, registrationPaymentPage, sortPaymentRows } from './payments.ts';
+
+describe('提交报名后的缴费入口', () => {
+  it('已通过和待审核的收费报名都进入对应组别的缴费页', () => {
+    const base = { competitionId: 't1', groupId: 'g2', guestToken: 'guest+test', hasFee: true };
+    for (const status of ['approved', 'pending']) {
+      assert.equal(registrationPaymentPage({ ...base, status }), '/competitions/t1/payment?group=g2&token=guest%2Btest');
+    }
+    assert.equal(registrationPaymentPage({ competitionId: 't1', status: 'approved', hasFee: true }), '/competitions/t1/payment');
+    assert.equal(registrationPaymentPage({ ...base, status: 'approved', hasFee: false }), null);
+    assert.equal(registrationPaymentPage({ ...base, status: 'rejected' }), null);
+  });
+
+  it('只按本次选中的项目判断是否收费', () => {
+    const setting = { singlesFee: 0, doublesFee: 3000 };
+    assert.equal(hasRegistrationFee(setting, [{ isDouble: false }]), false);
+    assert.equal(hasRegistrationFee(setting, [{ isDouble: false }, { isDouble: true }]), true);
+    assert.equal(hasRegistrationFee(null, [{ isDouble: true }]), false);
+  });
+});
 
 const row = (id, overrides = {}) => ({
   id,

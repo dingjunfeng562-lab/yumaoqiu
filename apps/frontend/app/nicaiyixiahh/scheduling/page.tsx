@@ -30,7 +30,7 @@ import {
 } from 'antd';
 import { DeleteOutlined, DownloadOutlined, DownOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { apiFetch } from '@/lib/api';
-import { roundCn } from '@/lib/round';
+import { matchupText, scheduleGroupLabel, type ConflictItem, type ScheduleMatch } from '@/lib/court-schedule';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
 
@@ -113,53 +113,6 @@ interface Venue {
   isActive: boolean;
 }
 
-interface ConflictItem {
-  type: 'VENUE' | 'PLAYER' | 'DEPENDENCY' | 'UNSCHEDULED' | 'GROUP_VENUE' | 'GROUP_DATE';
-  matchIds: string[];
-  message: string;
-}
-
-interface ScheduleMatch {
-  /** 轮空场：首轮一方没有对手、直接晋级，不用排场地和时间。 */
-  isBye?: boolean;
-  /** 预排的淘汰赛空位：双方占位名（A组第1名 / 待定）。 */
-  placeholderNames?: [string, string] | null;
-  groupId: string | null;
-  groupName: string | null;
-  scheduleLocked: boolean;
-  scheduleOverride: boolean;
-  allowedVenueIds: string[] | null;
-  /** 组别比赛日期（YYYY-MM-DD），null 为不限；dateOverride 为人工确认的临时改期。 */
-  allowedDates?: string[] | null;
-  dateOverride?: boolean;
-  id: string;
-  teamMatchId?: string | null;
-  team1Name?: string | null;
-  team2Name?: string | null;
-  eventId: string | null;
-  eventType: string;
-  eventTypeLabel: string;
-  round: string;
-  roundNo: number;
-  matchNo: number;
-  venueSequence?: number | null;
-  side1Id?: string | null;
-  side2Id?: string | null;
-  side1?: { name: string; affiliation: string } | null;
-  side2?: { name: string; affiliation: string } | null;
-  status: string;
-  scheduleStatus: string;
-  dependenciesReady: boolean;
-  venueId?: string | null;
-  venueName?: string | null;
-  scheduledAt?: string | null;
-  scheduledAtLocal?: string | null;
-  durationMinutes: number;
-  startedAt?: string | null;
-  finishedAt?: string | null;
-  conflicts: ConflictItem[];
-}
-
 function formatActualDuration(row: ScheduleMatch) {
   if (!row.startedAt) return '—';
   const end = row.finishedAt ? new Date(row.finishedAt).getTime() : Date.now();
@@ -171,6 +124,9 @@ function formatActualDuration(row: ScheduleMatch) {
 }
 
 interface ScheduleData {
+  scope?: string;
+  boardVersion?: string;
+  boardGap?: number;
   groups?: GroupVenueRule[];
   /** 赛事开始到结束的每一天，「组别场地与日期」里的比赛日期从这里选。 */
   tournamentDays?: string[];
@@ -200,14 +156,6 @@ type ManualPreview = {
   venues: Array<{ id: string; name: string; inGroup: boolean; available: boolean; reason: string | null }>;
 };
 
-// 对阵文字：团体赛写两队；轮空场没有对手的一边写「轮空」，其余未定的写「待定」。
-function matchupText(match: ScheduleMatch) {
-  if (match.teamMatchId) return `${match.team1Name ?? '待定'} VS ${match.team2Name ?? '待定'}`;
-  const side = (value: { name: string } | null | undefined, index: 0 | 1) =>
-    value?.name ?? (match.isBye ? '轮空' : match.placeholderNames?.[index] ?? '待定');
-  return `${side(match.side1, 0)} VS ${side(match.side2, 1)}`;
-}
-
 function hasSecondStageFormat(format?: string | null) {
   return SECOND_STAGE_FORMATS.includes(format ?? '');
 }
@@ -231,13 +179,6 @@ function parseScheduleLocalTime(value: string) {
     .minute(Number(match[5]))
     .second(0)
     .millisecond(0);
-}
-
-function scheduleGroupLabel(row: ScheduleMatch) {
-  const round = row.round?.trim();
-  if (!round) return '—';
-  if (row.roundNo === 0) return round.endsWith('组') ? round : `${round}组`;
-  return roundCn(round);
 }
 
 function rowConflictClass(row: ScheduleMatch) {
@@ -268,12 +209,17 @@ export default function AdminSchedulingPage() {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedTournamentId, setSelectedTournamentId] = useState('');
   const [selectedEventId, setSelectedEventId] = useState('');
-  const [schedule, setSchedule] = useState<ScheduleData>({ venues: [], matches: [], conflicts: [] });
+  const [loadedSchedule, setSchedule] = useState<ScheduleData>({ venues: [], matches: [], conflicts: [] });
   const [loading, setLoading] = useState(false);
   const [autoModalOpen, setAutoModalOpen] = useState(false);
   const [autoPreview, setAutoPreview] = useState<AutoPreview | null>(null);
   const [autoPayload, setAutoPayload] = useState<Record<string, unknown> | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
+  const boardUrl = '/nicaiyixiahh/court-schedule?tournamentId=' + encodeURIComponent(selectedTournamentId);
+  const scheduleRequest = useRef(0);
+  const scheduleScope = useRef('');
+  const scope = selectedTournamentId + '/' + selectedEventId;
+  const schedule = loadedSchedule.scope === scope ? loadedSchedule : { venues: [], matches: [], conflicts: [] } as ScheduleData;
   const [manualPreview, setManualPreview] = useState<ManualPreview | null>(null);
   const manualVersion = useRef(0);
   const [includeLocked, setIncludeLocked] = useState(false);
@@ -310,17 +256,18 @@ export default function AdminSchedulingPage() {
   const activeVenues = useMemo(() => configuredVenues.filter((venue) => venue.isActive), [configuredVenues]);
 
   async function loadSchedule(tournamentId = selectedTournamentId, eventId = selectedEventId) {
-    if (!token || !tournamentId) return;
+    if (!token || !tournamentId || scheduleScope.current !== tournamentId + '/' + eventId) return;
+    const request = ++scheduleRequest.current;
     setLoading(true);
     try {
       const query = new URLSearchParams({ tournamentId });
       if (eventId) query.set('eventId', eventId);
       const data = await apiFetch<ScheduleData>(`/scheduling?${query.toString()}`, { token });
-      setSchedule(data);
+      if (request === scheduleRequest.current && scheduleScope.current === scope) setSchedule({ ...data, scope });
     } catch (error) {
       message.error(error instanceof Error ? error.message : '加载排程失败');
     } finally {
-      setLoading(false);
+      if (request === scheduleRequest.current) setLoading(false);
     }
   }
 
@@ -359,23 +306,26 @@ export default function AdminSchedulingPage() {
     let cancelled = false;
     const query = new URLSearchParams({ tournamentId: selectedTournamentId });
     if (selectedEventId) query.set('eventId', selectedEventId);
-    let request = 0;
+    scheduleScope.current = scope;
     const refresh = async () => {
-      const version = ++request;
+      const version = ++scheduleRequest.current;
       try {
         const data = await apiFetch<ScheduleData>(`/scheduling?${query.toString()}`, { token });
-        if (!cancelled && version === request) setSchedule(data);
+        if (!cancelled && version === scheduleRequest.current) setSchedule({ ...data, scope });
       } catch (error) { if (!cancelled) message.error(error instanceof Error ? error.message : '加载排程失败'); }
-      finally { if (!cancelled) setLoading(false); }
+      finally { if (!cancelled && version === scheduleRequest.current) setLoading(false); }
     };
     const socket = io(`${API_BASE.replace(/\/api\/?$/, '')}/scores`, { transports: ['polling', 'websocket'], withCredentials: true });
-    let timer: ReturnType<typeof setTimeout>;
-    const queueRefresh = () => { clearTimeout(timer); timer = setTimeout(() => void refresh(), 150); };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const queueRefresh = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; void refresh(); }, 150);
+    };
     socket.on('connect', queueRefresh);
     socket.on('bracket:update', (payload: { tournamentId?: string }) => { if (payload.tournamentId === selectedTournamentId) queueRefresh(); });
     void refresh();
-    return () => { cancelled = true; clearTimeout(timer); socket.disconnect(); };
-  }, [token, selectedTournamentId, selectedEventId]);
+    return () => { cancelled = true; scheduleScope.current = ''; clearTimeout(timer); socket.disconnect(); };
+  }, [token, selectedTournamentId, selectedEventId, scope]);
 
   async function autoSchedule(values: {
     startAt: Dayjs; dailyEndTime: Dayjs; hasBreakPeriods?: boolean;
@@ -415,7 +365,8 @@ export default function AdminSchedulingPage() {
     setScheduleBusy(true);
     try {
       await apiFetch('/scheduling/auto', { method: 'POST', token, body: JSON.stringify({ ...autoPayload, fingerprint: autoPreview.fingerprint }) });
-      setAutoPreview(null); await loadSchedule(); message.success('排程已应用，大屏及裁判端已同步更新');
+      setAutoPreview(null); message.success('排程已应用，大屏及裁判端已同步更新');
+      router.push('/nicaiyixiahh/court-schedule?tournamentId=' + encodeURIComponent(String(autoPayload.tournamentId)));
     } catch (e) { message.error(e instanceof Error ? e.message : '应用失败，请重新预览'); }
     finally { setScheduleBusy(false); }
   }
@@ -433,7 +384,7 @@ export default function AdminSchedulingPage() {
           includeLocked,
         }),
       });
-      setSchedule(data);
+      if (scheduleScope.current === scope) setSchedule({ ...data, scope });
       message.success(includeLocked ? '已清空未开始比赛的排程及人工固定' : '已清空排程，人工固定的比赛已保留');
     } catch (error) {
       message.error(error instanceof Error ? error.message : '取消场地排程失败');
@@ -633,6 +584,7 @@ export default function AdminSchedulingPage() {
     if (Array.isArray(value)) return value.map(item => logDescription(item)).join('\n');
     if (!value || typeof value !== 'object') return '—';
     const row = value as Record<string, unknown>;
+    if (Array.isArray(row.rows)) return logDescription(row.rows);
     if (row.groupId) return `${String(row.name ?? '组别')}：${row.restrictVenues ? (row.venueIds as string[]).map(id => configuredVenues.find(v => v.id === id)?.name ?? '已删除场地').join('、') : '不限制'}；比赛日期：${playDaysText(row.playDates as string[] | undefined)}`;
     if (row.matchId) {
       const match = schedule.matches.find(m => m.id === row.matchId);
@@ -824,7 +776,8 @@ export default function AdminSchedulingPage() {
         />
       )}
 
-      <Card title="赛程表" size="small" className="schedule-table-compact">
+      <Card title="赛程表" size="small" className="schedule-table-compact"
+        extra={<Button disabled={!selectedTournamentId} href={boardUrl} target="_blank" rel="noopener noreferrer">打开场地排程表 ↗</Button>}>
         <Table
           rowKey="id"
           size="small"
@@ -1118,10 +1071,20 @@ export default function AdminSchedulingPage() {
             <InputNumber min={0} max={10} addonAfter="场" style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item name="overrideMatchMinutes" valuePropName="checked"><Checkbox>统一覆盖未固定比赛的预估时长（否则保留各场时长）</Checkbox></Form.Item>
-          <Form.Item name="matchMinutes" label="单场预估时长（分钟）" rules={[{ required: true }]}>
-            <InputNumber min={1} style={{ width: '100%' }} />
+          <Form.Item
+            name="matchMinutes"
+            label="单场预估时长（分钟）"
+            rules={[{ required: true }]}
+            extra="改了这里会自动勾上「统一覆盖」，否则排程仍按各场原来的时长（例如 45 分钟）计算，看起来就像场间空出了一大段。"
+          >
+            <InputNumber min={1} style={{ width: '100%' }} onChange={() => autoForm.setFieldValue('overrideMatchMinutes', true)} />
           </Form.Item>
-          <Form.Item name="breakMinutes" label="场间间隔（分钟）" rules={[{ required: true }]}>
+          <Form.Item
+            name="breakMinutes"
+            label="场间间隔（分钟）"
+            rules={[{ required: true }]}
+            extra="同一场地两场之间额外空出的时间；每场占用的时间是「单场预估时长 + 场间间隔」。"
+          >
             <InputNumber min={0} style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item name="venueIds" label="使用场地（不选则使用全部启用场地）">
@@ -1212,7 +1175,7 @@ export default function AdminSchedulingPage() {
       <Modal title="最近 50 条排程调整记录" open={logs !== null} onCancel={() => setLogs(null)} footer={null} width={850}>
         <Table rowKey="id" dataSource={logs ?? []} pagination={{ pageSize: 10 }} columns={[
           { title: '时间', render: (_, r) => formatTime(r.createdAt) },
-          { title: '操作', render: (_, r) => ({ AUTO: '自动排程', MANUAL: '人工调整', CLEAR: '清空排程', GROUP_VENUES: '组别场地配置', KNOCKOUT_PLACEHOLDERS: '预排淘汰赛空位', KNOCKOUT_PLACEHOLDERS_REMOVE: '删除淘汰赛空位' }[r.action] ?? r.action) },
+          { title: '操作', render: (_, r) => ({ AUTO: '自动排程', MANUAL: '人工调整', BOARD_MOVE: '排程板调场', BOARD_SWAP: '场次互换', BOARD_UNDO: '撤销调场', CLEAR: '清空排程', GROUP_VENUES: '组别场地配置', KNOCKOUT_PLACEHOLDERS: '预排淘汰赛空位', KNOCKOUT_PLACEHOLDERS_REMOVE: '删除淘汰赛空位' }[r.action] ?? r.action) },
           { title: '操作人', dataIndex: 'actorName' },
         ]} expandable={{ expandedRowRender: r => <div style={{ maxHeight: 320, overflow: 'auto' }}><Typography.Text strong>调整前</Typography.Text><pre>{logDescription(r.before)}</pre><Typography.Text strong>调整后</Typography.Text><pre>{logDescription(r.after)}</pre></div> }} />
       </Modal>

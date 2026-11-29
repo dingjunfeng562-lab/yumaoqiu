@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { SecondStageBracket, type SecondStageData } from './SecondStageBracket';
 import { finalStage, orderFinalPair, roundTitle } from '@/lib/match-display';
+import { compactGroupRankLabel } from '@/lib/second-stage-ranking';
 
 // ─────────────────────────────────────────────────────────────────────
 // Types — kept compatible with previous callers
@@ -327,10 +328,22 @@ function useBracketZoomGestures(
 export function KnockoutBracket({
   data,
   allowAdminSwap = false,
+  defaultOpen = true,
+  groupName,
+  searchKeyword,
+  searchHits,
 }: {
   data: KnockoutBracketData;
   allowAdminSwap?: boolean;
+  /** 报名组别名，如「小学生甲组」；没有时退回接口里的 groupLabel。 */
+  groupName?: string;
+  /** 搜索关键词：命中人数显示在标题栏。 */
+  searchKeyword?: string;
+  searchHits?: number;
+  /** 默认展开；赛事列表里只有一个项目默认展开，其余折叠。 */
+  defaultOpen?: boolean;
 }) {
+  const [open, setOpen] = useState(defaultOpen);
   const groupStageInputMatches = useMemo(
     () => data.matches.filter((match) => isGroupStageMatch(match)),
     [data.matches],
@@ -341,8 +354,18 @@ export function KnockoutBracket({
   );
   const hasGroupStageMatches = groupStageInputMatches.length > 0;
   const hasBracketMatches = bracketInputMatches.length > 0;
-  const canShowTree = hasBracketMatches && !hasGroupStageMatches;
+  // 只要有淘汰赛对阵就允许树形视图；小组赛和淘汰赛同页时也能看树。
+  const canShowTree = hasBracketMatches;
   const groupRosters = data.groups ?? [];
+  // 每组出线名额：从第二阶段骨架的「X组第N名」占位里取最大值，取不到按 2 人。
+  const qualifiersPerGroup = useMemo(() => {
+    let max = 0;
+    for (const p of data.knockoutSkeleton?.participants ?? []) {
+      const hit = /第(\d+)名/.exec(p.name ?? '');
+      if (hit) max = Math.max(max, Number(hit[1]));
+    }
+    return max || 2;
+  }, [data.knockoutSkeleton]);
 
   // 第二阶段对阵骨架：小组赛出线前（尚无真实淘汰赛场次）按预排骨架渲染一棵独立对阵树，
   // 签位为「X组第N名」占位。作为独立卡片渲染，与小组赛名次解析互不干扰。
@@ -351,11 +374,11 @@ export function KnockoutBracket({
       ? {
           id: `${data.id}-skeleton`,
           title: `${data.groupLabel ?? '第二阶段'}对阵（出线前预排）`,
-          subtitle: '签位为「X组第N名」，小组赛出线后自动替换为真实选手',
+          subtitle: '小组赛出线后，签位自动显示对应选手',
           participants: data.knockoutSkeleton.participants.map((p) => ({
             id: p.id,
             position: p.position,
-            name: p.name,
+            name: compactGroupRankLabel(p.name),
             isBye: p.isBye,
           })),
           matches: data.knockoutSkeleton.matches
@@ -397,7 +420,8 @@ export function KnockoutBracket({
   const [slots, setSlots] = useState(baseSlots);
   const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(null);
   const [selectedMatch, setSelectedMatch] = useState<LayoutMatch | null>(null);
-  const [viewMode, setViewMode] = useState<'tree' | 'rounds'>('rounds');
+  // 淘汰赛默认用树形对阵图，轮次列表仍可手动切换。
+  const [viewMode, setViewMode] = useState<'tree' | 'rounds'>('tree');
   const [activeRound, setActiveRound] = useState(1);
   const [adminMode, setAdminMode] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -494,6 +518,17 @@ export function KnockoutBracket({
     return map;
   }, [slots]);
 
+  // 搜索命中的选手 id：淘汰赛里包含这些人的场次也要高亮。
+  const searchIds = useMemo(() => {
+    const q = (searchKeyword ?? '').trim().toLowerCase();
+    if (!q) return new Set<string>();
+    return new Set(
+      data.participants
+        .filter((participant) => (participant.name ?? '').toLowerCase().includes(q))
+        .map((participant) => participant.id),
+    );
+  }, [searchKeyword, data.participants]);
+
   // ── Find the path of matches a participant is on, given the slot they started in
   const highlightedKeys = useMemo(() => {
     if (!hoveredParticipantId) return new Set<string>();
@@ -547,6 +582,13 @@ export function KnockoutBracket({
   }
 
   // ── Stats for header
+  // 大标题已经写了赛事名称，这里只留「组别 · 项目」。
+  const headerTitle = (() => {
+    const title = data.title ?? '';
+    const name = data.tournamentName ?? '';
+    if (name && title.startsWith(name)) return title.slice(name.length).replace(/^[·\\s\-—]+/, '');
+    return title;
+  })();
   const totalMatches = data.matches.length;
   const liveCount = data.matches.filter((m) => normalizeStatus(m.status) === 'LIVE').length;
   const completedCount = data.matches.filter((m) => normalizeStatus(m.status) === 'COMPLETED').length;
@@ -570,7 +612,15 @@ export function KnockoutBracket({
       <header className="border-b border-blue-100 bg-gradient-to-r from-[#052163] via-[#0a5dd1] to-[#03205c] px-4 py-4 text-white sm:px-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="truncate text-base font-black tracking-wide sm:text-lg">{data.title}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              {(() => {
+                const badge = groupName || (data.groupLabel && data.groupLabel !== headerTitle ? data.groupLabel : '');
+                return badge ? (
+                  <span className="rounded bg-white/15 px-2 py-0.5 text-[11px] font-black text-white/95">{badge}</span>
+                ) : null;
+              })()}
+              <h2 className="truncate text-base font-black tracking-wide sm:text-lg">{headerTitle}</h2>
+            </div>
             {data.subtitle ? (
               <p className="mt-1 truncate text-[11px] font-semibold text-blue-100/85 sm:text-xs">
                 {data.subtitle}
@@ -578,6 +628,14 @@ export function KnockoutBracket({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5 text-[11px] font-bold text-blue-100/90 sm:text-xs">
+            <button
+              type="button"
+              onClick={() => setOpen((value) => !value)}
+              aria-expanded={open}
+              className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-white backdrop-blur transition hover:bg-white/20"
+            >
+              {open ? '收起' : '展开'}
+            </button>
             <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 backdrop-blur">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
               {totalMatches} 场比赛
@@ -586,6 +644,11 @@ export function KnockoutBracket({
               <span className="inline-flex items-center gap-1 rounded-full bg-red-500/85 px-2.5 py-1 text-white">
                 <span className="bracket-live-pulse h-1.5 w-1.5 rounded-full bg-white" />
                 {liveCount} 进行中
+              </span>
+            ) : null}
+            {searchKeyword && (searchHits ?? 0) > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/90 px-2.5 py-1 text-[#3b2600]">
+                命中 {searchHits} 人
               </span>
             ) : null}
             {completedCount > 0 ? (
@@ -669,10 +732,12 @@ export function KnockoutBracket({
       </header>
 
       {/* ── Body ─────────────────────────────────────────────── */}
-      {groupMatches.length ? (
+      {!open ? null : groupMatches.length ? (
         <GroupStageView
           matches={groupMatches}
           groups={groupRosters}
+          qualifiers={qualifiersPerGroup}
+          keyword={searchKeyword}
           bracketSize={bracketSize}
           sideFor={sideFor}
           winnerFor={winnerFor}
@@ -682,7 +747,7 @@ export function KnockoutBracket({
         />
       ) : null}
 
-      {hasBracketMatches ? viewMode === 'tree' && canShowTree ? (
+      {open && hasBracketMatches ? viewMode === 'tree' && canShowTree ? (
         <TreeView
           treeRef={treeRef}
           totalH={totalH}
@@ -690,6 +755,7 @@ export function KnockoutBracket({
           bracketSize={bracketSize}
           matches={matches}
           matchByKey={matchByKey}
+          searchIds={searchIds}
           colStride={colStride}
           xForCol={xForCol}
           xForRound={xForRound}
@@ -720,13 +786,14 @@ export function KnockoutBracket({
           onOpenMatch={(m) => setSelectedMatch(m)}
           onHoverParticipant={setHoveredParticipantId}
           highlightedKeys={highlightedKeys}
+          searchIds={searchIds}
           zoom={zoom}
           setZoom={setZoom}
           zoomLimits={{ min: ZOOM_MIN, max: ZOOM_MAX }}
         />
       ) : null}
 
-      {selectedMatch ? (
+      {open && selectedMatch ? (
         <MatchDetailModal
           match={selectedMatch}
           label={roundLabelForMatch(selectedMatch, bracketSize)}
@@ -737,8 +804,8 @@ export function KnockoutBracket({
         />
       ) : null}
     </section>
-    {skeletonData ? <KnockoutBracket data={skeletonData} /> : null}
-    {data.secondStage ? <SecondStageBracket data={data.secondStage} /> : null}
+    {open && skeletonData ? <KnockoutBracket data={skeletonData} defaultOpen /> : null}
+    {open && data.secondStage ? <SecondStageBracket data={data.secondStage} /> : null}
     </div>
   );
 }
@@ -754,6 +821,7 @@ function TreeView({
   bracketSize,
   matches,
   matchByKey,
+  searchIds,
   colStride,
   xForCol,
   xForRound,
@@ -786,6 +854,7 @@ function TreeView({
   sideFor: (match: BracketMatch, side: 1 | 2) => BracketParticipant | null;
   winnerFor: (match: BracketMatch) => BracketParticipant | null;
   highlightedKeys: Set<string>;
+  searchIds: Set<string>;
   onHoverParticipant: (id: string | null) => void;
   onOpenMatch: (m: LayoutMatch) => void;
   adminMode: boolean;
@@ -862,6 +931,21 @@ function TreeView({
   // (No separate champion column — the final winner card serves as the champion display.)
 
   useBracketZoomGestures(treeRef, setZoom, zoomLimits);
+
+  // 搜索命中的场次：把树滚到那一场，尽量居中显示。
+  useEffect(() => {
+    const box = treeRef.current;
+    if (!box || !searchIds.size) return;
+    const hit = matches.find((match) => (!!match.side1Id && searchIds.has(match.side1Id)) || (!!match.side2Id && searchIds.has(match.side2Id)));
+    if (!hit) return;
+    const cardX = (xForRound(hit.roundNo) + BOARD_PADDING) * zoom;
+    const cardY = (yForMatch(hit.roundNo, hit.index) + BOARD_PADDING) * zoom;
+    const targetX = cardX - box.clientWidth / 2 + (CARD_WIDTH * zoom) / 2;
+    const targetY = cardY - box.clientHeight / 2 + (CARD_HEIGHT * zoom) / 2;
+    box.scrollTo({ left: Math.max(0, targetX), top: Math.max(0, targetY), behavior: 'smooth' });
+    // 只在搜索词变化时滚一次，避免实时比分刷新时反复跳动。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchIds]);
 
   return (
     <div
@@ -1014,7 +1098,7 @@ function TreeView({
                 winner={winner}
                 side1={side1}
                 side2={side2}
-                highlight={highlighted}
+                highlight={highlighted || (!!m.side1Id && searchIds.has(m.side1Id)) || (!!m.side2Id && searchIds.has(m.side2Id))}
                 isFinal={isFinal}
                 onOpen={() => onOpenMatch(m)}
                 onHoverParticipant={onHoverParticipant}
@@ -1089,6 +1173,11 @@ function ParticipantBox({
         {participant.teamName && participant.members?.length ? (
           <span className="truncate text-center text-[10px] font-semibold text-slate-400">
             {participant.members.join(' / ')}
+          </span>
+        ) : null}
+        {participant.affiliation ? (
+          <span className="max-w-full truncate text-center text-[10px] font-semibold text-slate-400">
+            {participant.affiliation}
           </span>
         ) : null}
       </span>
@@ -1197,6 +1286,11 @@ function WinnerCard({
             {displayParticipant.members.join(' / ')}
           </span>
         ) : null}
+        {displayParticipant?.affiliation ? (
+          <span className="max-w-full truncate text-[10px] font-semibold leading-none text-slate-500">
+            {displayParticipant.affiliation}
+          </span>
+        ) : null}
         {/* Status / forfeit badge */}
         {bothForfeited ? (
           <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-black text-red-700">双方弃权</span>
@@ -1245,6 +1339,11 @@ function WinnerCard({
               {displayParticipant.members.join(' / ')}
             </span>
           ) : null}
+          {displayParticipant?.affiliation ? (
+            <span className="max-w-full truncate text-center text-[10px] font-semibold text-slate-400">
+              {displayParticipant.affiliation}
+            </span>
+          ) : null}
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1">
@@ -1274,114 +1373,194 @@ function WinnerCard({
 function GroupStageView({
   matches,
   groups,
+  qualifiers,
   bracketSize,
-  sideFor,
-  winnerFor,
-  onOpenMatch,
-  onHoverParticipant,
-  hoveredParticipantId,
+  keyword,
 }: {
   matches: LayoutMatch[];
   groups: BracketGroup[];
+  qualifiers: number;
   bracketSize: number;
+  /** 搜索关键词：只显示命中的组，并高亮命中选手。 */
+  keyword?: string;
   sideFor: (match: BracketMatch, side: 1 | 2) => BracketParticipant | null;
   winnerFor: (match: BracketMatch) => BracketParticipant | null;
   onOpenMatch: (m: LayoutMatch) => void;
   onHoverParticipant: (id: string | null) => void;
   hoveredParticipantId: string | null;
 }) {
-  const matchGroups = useMemo(() => {
-    const result: Array<{ key: string; title: string; matches: LayoutMatch[] }> = [];
-    for (const match of matches) {
-      const title = roundLabelForMatch(match, bracketSize);
-      const key = `${match.roundNo}-${title}`;
-      const group = result.find((item) => item.key === key);
-      if (group) group.matches.push(match);
-      else result.push({ key, title, matches: [match] });
+  // 与秩序册「流程表」第一阶段一致：每个小组一张「成员 × 成员」交叉对阵网格 + 胜次/净胜分/名次。
+  const grids = useMemo(() => {
+    const labelOf = (match: LayoutMatch) => roundLabelForMatch(match, bracketSize);
+    const scoreOf = (match: BracketMatch) => {
+      const pairs = (match.score ?? '').match(/(\d+)\s*[:：]\s*(\d+)/g) ?? [];
+      let p1 = 0;
+      let p2 = 0;
+      for (const pair of pairs) {
+        const [a, b] = pair.split(/[:：]/).map((v) => Number(v.trim()));
+        p1 += a;
+        p2 += b;
+      }
+      return [p1, p2] as const;
+    };
+    return groups.map((group) => {
+      const members = group.members;
+      const own = matches.filter((match) => labelOf(match) === group.label);
+      const byPair = new Map<string, LayoutMatch>();
+      for (const match of own) {
+        if (!match.side1Id || !match.side2Id) continue;
+        byPair.set(`${match.side1Id}>${match.side2Id}`, match);
+        byPair.set(`${match.side2Id}>${match.side1Id}`, match);
+      }
+      const stats = new Map<string, { wins: number; losses: number; pf: number; pa: number; forfeits: number; played: number }>();
+      for (const member of members) stats.set(member.id, { wins: 0, losses: 0, pf: 0, pa: 0, forfeits: 0, played: 0 });
+      const forfeitNotes: string[] = [];
+      for (const match of own) {
+        if (match.status !== 'COMPLETED') continue;
+        const [p1, p2] = scoreOf(match);
+        for (const [side, id, scored, conceded] of [
+          [1, match.side1Id, p1, p2],
+          [2, match.side2Id, p2, p1],
+        ] as Array<[1 | 2, string | null | undefined, number, number]>) {
+          if (!id) continue;
+          const row = stats.get(id);
+          if (!row) continue;
+          row.played += 1;
+          row.pf += scored;
+          row.pa += conceded;
+          if (match.winnerSide === side) row.wins += 1;
+          else row.losses += 1;
+        }
+        if (match.forfeitedSide) {
+          const loserId = match.forfeitedSide === 1 ? match.side1Id : match.side2Id;
+          const loser = loserId ? members.find((m) => m.id === loserId) : null;
+          const row = loserId ? stats.get(loserId) : null;
+          if (row) row.forfeits += 1;
+          forfeitNotes.push(`${loser?.name ?? '选手'}${match.forfeitLabel ?? '弃权'}`);
+        }
+      }
+      const ranking = [...members]
+        .map((member) => ({ member, stat: stats.get(member.id)! }))
+        .sort((a, b) => b.stat.wins - a.stat.wins || (b.stat.pf - b.stat.pa) - (a.stat.pf - a.stat.pa) || b.stat.pf - a.stat.pf);
+      const rankOf = new Map(ranking.map((item, index) => [item.member.id, index + 1]));
+      return { group, members, byPair, stats, rankOf, forfeitNotes, done: own.filter((m) => m.status === 'COMPLETED').length, total: own.length };
+    });
+  }, [bracketSize, groups, matches]);
+
+  const cellText = (selfId: string, oppId: string, match?: LayoutMatch) => {
+    if (!match) return '—';
+    if (match.status === 'COMPLETED') {
+      const pairs = (match.score ?? '').match(/(\d+)\s*[:：]\s*(\d+)/g) ?? [];
+      let p1 = 0;
+      let p2 = 0;
+      for (const pair of pairs) {
+        const [a, b] = pair.split(/[:：]/).map((v) => Number(v.trim()));
+        p1 += a;
+        p2 += b;
+      }
+      const self = match.side1Id === selfId ? p1 : p2;
+      const opp = match.side1Id === selfId ? p2 : p1;
+      return `${self}:${opp}`;
     }
-    return result;
-  }, [bracketSize, matches]);
+    if (match.status === 'LIVE') return '比赛中';
+    return '待赛';
+  };
 
   return (
     <div className="border-b border-blue-100 bg-[#f7f9fd] px-4 py-4 sm:px-6 sm:py-5">
-      <div className="space-y-4">
-        {groups.length ? (
-          <section className="space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <h3 className="text-sm font-black text-[#03205c]">分组名单</h3>
-              <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-black text-blue-700">
-                {groups.length} 组
-              </span>
-            </div>
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {groups.map((group) => (
-                <article key={group.code} className="overflow-hidden rounded-xl border border-blue-100 bg-white shadow-sm">
-                  <div className="flex items-center justify-between gap-3 border-b border-blue-50 bg-blue-50/55 px-4 py-3">
-                    <h4 className="text-sm font-black text-[#03205c]">{group.label}</h4>
-                    <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-black text-blue-700">
-                      {group.members.length} 人
-                    </span>
-                  </div>
-                  <div className="divide-y divide-blue-50">
-                    {group.members.map((member, index) => (
-                      <div key={member.id} className="flex items-center gap-3 px-4 py-3">
-                        <span className="grid h-6 w-6 shrink-0 place-items-center rounded bg-slate-100 text-[11px] font-black text-slate-500">
-                          {index + 1}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            {member.seed ? (
-                              <span className="shrink-0 rounded bg-[#03205c] px-1.5 py-0.5 text-[10px] font-black text-white">
-                                {member.seed}
-                              </span>
-                            ) : null}
-                            <p className="truncate text-sm font-black text-slate-800">{member.name}</p>
-                          </div>
-                          {member.teamName && member.members?.length ? (
-                            <p className="mt-0.5 truncate text-xs font-semibold text-slate-400">
-                              {member.members.join(' / ')}
-                            </p>
-                          ) : null}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </article>
-              ))}
-            </div>
-          </section>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-black text-[#03205c]">第一阶段 · 小组循环对阵图</h3>
+          <span className="text-[11px] font-semibold text-slate-500">
+            每组取前 {qualifiers} 名出线 · 排序：胜次 → 净胜分
+          </span>
+        </div>
+        {keyword ? (
+          <p className="rounded-lg bg-amber-50 px-3 py-2 text-[12px] font-bold text-amber-800">
+            搜索结果：只显示包含「{keyword}」的组
+          </p>
         ) : null}
-
-        {matchGroups.map((group) => (
-          <section key={group.key} className="space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <h3 className="text-sm font-black text-[#03205c]">{group.title}</h3>
-              <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-black text-blue-700">
-                {group.matches.length} 场
-              </span>
-            </div>
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-              {group.matches.map((match) => {
-                const highlighted =
-                  Boolean(hoveredParticipantId) &&
-                  (match.side1Id === hoveredParticipantId || match.side2Id === hoveredParticipantId);
-                return (
-                  <MatchCard
-                    key={match.layoutKey}
-                    match={match}
-                    side1={sideFor(match, 1)}
-                    side2={sideFor(match, 2)}
-                    winner={winnerFor(match)}
-                    highlight={highlighted}
-                    variant="list"
-                    onOpen={() => onOpenMatch(match)}
-                    onHoverParticipant={onHoverParticipant}
-                  />
-                );
-              })}
-            </div>
-          </section>
-        ))}
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {grids
+            .filter(({ group, members }) => !keyword
+              || group.label.toLowerCase().includes(keyword)
+              || members.some((member) => (member.name ?? '').toLowerCase().includes(keyword)))
+            .map(({ group, members, byPair, stats, rankOf, forfeitNotes, done, total }) => {
+            const finished = total > 0 && done === total;
+            return (
+            <article key={group.code} className={`overflow-x-auto rounded-xl bg-white shadow-sm ${keyword ? 'border-2 border-amber-400 ring-2 ring-amber-100' : 'border border-blue-100'}`}>
+              <div className="flex items-center justify-between gap-3 border-b border-blue-50 bg-blue-50/55 px-4 py-2.5">
+                <h4 className="text-sm font-black text-[#03205c]">{group.label}</h4>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-black ${done === total && total > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-white text-blue-700'}`}>
+                  {total === 0 ? '无比赛' : done === total ? '已完赛' : `进行中 ${done}/${total}`}
+                </span>
+              </div>
+              <table className="w-full min-w-[360px] border-collapse text-left text-[11px]">
+                <thead>
+                  <tr className="bg-slate-50 text-[10px] font-black text-slate-500">
+                    <th className="px-1.5 py-1.5">#</th>
+                    <th className="px-1.5 py-1.5">选手</th>
+                    {members.map((member, index) => (
+                      <th key={member.id} className="w-10 px-1 py-1.5 text-center" title={member.name}>
+                        {index + 1}
+                      </th>
+                    ))}
+                    <th className="w-10 px-1 py-1.5 text-center">胜次</th>
+                    <th className="w-12 px-1 py-1.5 text-center">净胜分</th>
+                    <th className="w-12 px-1 py-1.5 text-center">名次</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-blue-50">
+                  {members.map((member, index) => {
+                    const stat = stats.get(member.id)!;
+                    const rank = rankOf.get(member.id) ?? 0;
+                    const advanced = finished && rank <= qualifiers && stat.played > 0;
+                    return (
+                      <tr key={member.id} className={
+                        keyword && (member.name ?? '').toLowerCase().includes(keyword)
+                          ? 'bg-amber-100'
+                          : advanced ? 'bg-[#f5f8ff]' : undefined
+                      }>
+                        <td className="px-1.5 py-1.5 font-black tabular-nums text-slate-400">{index + 1}</td>
+                        <td className="whitespace-nowrap px-1.5 py-1.5">
+                          <span className="font-black text-slate-800">{member.name}</span>
+                          {stat.forfeits ? (
+                            <span className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-black text-amber-700">弃权</span>
+                          ) : null}
+                        </td>
+                        {members.map((opponent, j) => {
+                          const cell = index === j ? '×' : cellText(member.id, opponent.id, byPair.get(`${member.id}>${opponent.id}`));
+                          const played = index !== j && cell !== '待赛' && cell !== '—';
+                          return (
+                            <td
+                              key={opponent.id}
+                              className={`px-1 py-1.5 text-center tabular-nums ${index === j ? 'bg-slate-100 text-slate-300' : played ? 'font-bold text-slate-700' : 'text-slate-400'}`}
+                            >
+                              {cell}
+                            </td>
+                          );
+                        })}
+                        <td className="px-1 py-1.5 text-center font-bold tabular-nums text-slate-700">{stat.played ? stat.wins : '—'}</td>
+                        <td className="px-1 py-1.5 text-center tabular-nums text-slate-600">{stat.played ? stat.pf - stat.pa : '—'}</td>
+                        <td className="px-1 py-1.5 text-center">
+                          <span className={`tabular-nums ${advanced ? 'font-black text-amber-700' : 'text-slate-500'}`}>{rank}</span>
+                          {advanced ? (
+                            <span className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-black text-amber-700">晋级</span>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-blue-50 px-3 py-2 text-[10px] font-semibold text-slate-400">
+                <span>横排数字对应上方序号；已完赛格显示本人得分:对手得分</span>
+                {forfeitNotes.length ? <span className="text-amber-700">弃权：{forfeitNotes.join('、')}</span> : null}
+              </div>
+            </article>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -1402,6 +1581,7 @@ function RoundsView({
   onOpenMatch,
   onHoverParticipant,
   highlightedKeys,
+  searchIds,
   zoom,
   setZoom,
   zoomLimits,
@@ -1416,6 +1596,7 @@ function RoundsView({
   onOpenMatch: (m: LayoutMatch) => void;
   onHoverParticipant: (id: string | null) => void;
   highlightedKeys: Set<string>;
+  searchIds: Set<string>;
   zoom: number;
   setZoom: Dispatch<SetStateAction<number>>;
   zoomLimits: { min: number; max: number };
@@ -1475,7 +1656,7 @@ function RoundsView({
               side1={sideFor(m, 1)}
               side2={sideFor(m, 2)}
               winner={winnerFor(m)}
-              highlight={highlightedKeys.has(m.layoutKey)}
+              highlight={highlightedKeys.has(m.layoutKey) || (!!m.side1Id && searchIds.has(m.side1Id)) || (!!m.side2Id && searchIds.has(m.side2Id))}
               variant="list"
               onOpen={() => onOpenMatch(m)}
               onHoverParticipant={onHoverParticipant}
@@ -1718,6 +1899,11 @@ function SideRow({
           {participant?.teamName && participant.members?.length ? (
             <span className="truncate text-center text-[10px] font-semibold text-slate-400">
               {participant.members.join(' / ')}
+            </span>
+          ) : null}
+          {participant?.affiliation ? (
+            <span className="max-w-full truncate text-center text-[10px] font-semibold text-slate-400">
+              {participant.affiliation}
             </span>
           ) : null}
         </span>

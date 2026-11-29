@@ -150,6 +150,25 @@ export default function TeamCompetitionDetailPage() {
     await apiFetch(`/team-competitions/team-matches/${active.encounter.id}/lineups`, { method: 'PUT', token, body: JSON.stringify({ selections: values.selections, lock, overrideConfirmed: lineupOverride }) });
     setActive(null); message.success(lock ? '本项双方名单已锁定' : '本项名单已保存，开赛前请锁定'); await loadData();
   }
+  async function clearLineup() {
+    if (!active) return;
+    await apiFetch(`/team-competitions/team-matches/${active.encounter.id}/lineups/clear`, {
+      method: 'POST', token,
+      body: JSON.stringify({ teamCompetitionItemId: active.item.id, overrideConfirmed: true }),
+    });
+    setActive(null); message.success('已取消本项填报'); await loadData();
+  }
+  function confirmClearLineup() {
+    if (!active) return;
+    Modal.confirm({
+      title: '取消本项填报？',
+      content: active.match.lineupLocked
+        ? '将清空本项双方出场名单并解除锁定，之后需要重新填报并锁定。'
+        : '将清空本项已填写的双方出场名单，之后可以重新填报。',
+      okText: '取消填报', cancelText: '返回', okButtonProps: { danger: true },
+      onOk: () => submit(clearLineup),
+    });
+  }
   function openForfeit(encounter: Encounter, match?: ChildMatch) {
     forfeitForm.resetFields();
     setForfeiting({ encounter, match });
@@ -173,6 +192,7 @@ export default function TeamCompetitionDetailPage() {
   const rosterText = `每队人数不限 · ${teamAppearanceLabel(competition.maxPlayerAppearances)}`;
   const activeFinal = Boolean(active && (['COMPLETED', 'CANCELLED'].includes(active.match.status) || ['COMPLETED', 'CANCELLED'].includes(active.encounter.status)));
   const activeReadonly = activeFinal || Boolean(active && !lineupOverride && (active.match.lineupLocked || active.match.status !== 'PENDING'));
+  const activeHasLineup = Boolean(active && active.encounter.lineups.some(row => row.teamCompetitionItemId === active.item.id));
   const taken = new Set(competition.teams.filter(team => team.id !== editingTeam?.id).flatMap(team => team.members.map(p => p.id)));
   const selected = players.filter(p => selectedIds.includes(p.id));
   const ruleText = competition.customGamePoint
@@ -274,7 +294,7 @@ export default function TeamCompetitionDetailPage() {
         <Form.Item name="reason" label="原因"><Input maxLength={100} placeholder={forfeiting?.match ? '例如：无女队员，本项无法出场' : '例如：全队未到场'} /></Form.Item>
       </Form>
     </Modal>
-    <Modal title={active ? `第 ${active.match.matchNo} 项 · ${active.item.eventTypeLabel}出场名单` : '出场名单'} open={Boolean(active)} onCancel={() => setActive(null)} width={740} footer={activeReadonly ? <Space>{!activeFinal && <Button danger onClick={() => Modal.confirm({ title: '确认例外换人？', content: '原则上名单锁定后或比赛中不能换人。确认后可从本队名单重新选择，当前比分和比赛进度保留。', okText: '确认例外换人', cancelText: '取消', onOk: () => setLineupOverride(true) })}>例外换人</Button>}<Button onClick={() => setActive(null)}>关闭</Button></Space> : <Space wrap><Button onClick={() => setActive(null)}>取消</Button>{!lineupOverride && <Button loading={busy} onClick={() => submit(() => saveLineup(false))}>保存待确认</Button>}<Button type="primary" loading={busy} onClick={() => submit(() => saveLineup(true))}>{lineupOverride ? '保存例外换人' : '保存并锁定本项名单'}</Button></Space>}>
+    <Modal title={active ? `第 ${active.match.matchNo} 项 · ${active.item.eventTypeLabel}出场名单` : '出场名单'} open={Boolean(active)} onCancel={() => setActive(null)} width={740} footer={activeReadonly ? <Space>{!activeFinal && activeHasLineup && <Button danger onClick={confirmClearLineup}>取消填报</Button>}{!activeFinal && <Button danger onClick={() => Modal.confirm({ title: '确认例外换人？', content: '原则上名单锁定后或比赛中不能换人。确认后可从本队名单重新选择，当前比分和比赛进度保留。', okText: '确认例外换人', cancelText: '取消', onOk: () => setLineupOverride(true) })}>例外换人</Button>}<Button onClick={() => setActive(null)}>关闭</Button></Space> : <Space wrap><Button onClick={() => setActive(null)}>取消</Button>{activeHasLineup && <Button danger loading={busy} onClick={confirmClearLineup}>取消填报</Button>}{!lineupOverride && <Button loading={busy} onClick={() => submit(() => saveLineup(false))}>保存待确认</Button>}<Button type="primary" loading={busy} onClick={() => submit(() => saveLineup(true))}>{lineupOverride ? '保存例外换人' : '保存并锁定本项名单'}</Button></Space>}>
       <Alert type={activeReadonly ? 'info' : 'warning'} showIcon title={activeReadonly ? '本项名单已锁定或比赛已结束。' : lineupOverride ? '本次为已确认的例外换人，比分和进度保留。选手必须来自本队名单。' : '请确认双方选手后锁定本项名单。'} description={`本场团体对阵：${teamAppearanceLabel(competition.maxPlayerAppearances)}，下一轮重新计算。`} style={{ marginBottom: 16 }} />
       <Form form={lineupForm} layout="vertical" disabled={activeReadonly}>
         <Form.List name="selections">{fields => <Space orientation="vertical" style={{ width: '100%' }}>{fields.map(field => {

@@ -1,6 +1,7 @@
 'use client';
 
 import { SecondStageCrossBracket } from './SecondStageCrossBracket';
+import { compactGroupRankLabel, secondStageRankingLimit } from '@/lib/second-stage-ranking';
 
 export type SecondStageStatus = 'NOT_STARTED' | 'DRAFT' | 'CONFIRMED' | 'FINISHED' | string;
 export type SecondStageRankingMode = 'TOP_6' | 'TOP_8' | string;
@@ -51,11 +52,14 @@ export type SecondStageEligibleEntrant = {
 
 export type SecondStageData = {
   status?: SecondStageStatus;
+  /** 特殊赛制标记（如番茄杯交叉签位），普通赛事为空 */
+  kind?: string | null;
   secondStageStatus?: SecondStageStatus;
   mode?: string | null;
   secondStageMode?: string | null;
   modeText?: string | null;
   rankingMode?: SecondStageRankingMode;
+  rankingLimit?: number | null;
   rankingModeText?: string | null;
   slotSourceText?: string | null;
   slots?: SecondStageSlot[];
@@ -85,13 +89,13 @@ function normalizedStatus(data: SecondStageData) {
 
 export function SecondStageBracket({ data }: { data: SecondStageData }) {
   const status = normalizedStatus(data);
-  const rankingMode = data.rankingMode ?? 'TOP_8';
+  const rankingLimit = secondStageRankingLimit(data);
   const formal = status === 'CONFIRMED' || status === 'FINISHED';
   const slots = [...(data.slots ?? [])].sort(
     (a, b) => SLOT_ORDER.indexOf(a.slot) - SLOT_ORDER.indexOf(b.slot),
   );
   const rankings = [...(data.rankings ?? [])]
-    .filter((ranking) => rankingMode !== 'TOP_6' || ranking.rank <= 6)
+    .filter((ranking) => ranking.rank <= rankingLimit)
     .sort((a, b) => a.rank - b.rank);
   const hasPreview = slots.length > 0 || (data.matches ?? []).length > 0;
 
@@ -109,7 +113,7 @@ export function SecondStageBracket({ data }: { data: SecondStageData }) {
           </div>
           <div className="flex flex-wrap gap-2 text-[11px] font-black sm:text-xs">
             <span className="rounded-full bg-white/15 px-2.5 py-1">{STATUS_TEXT[status] ?? status}</span>
-            <span className="rounded-full bg-white/15 px-2.5 py-1">{data.rankingModeText ?? '取前8名'}</span>
+            <span className="rounded-full bg-white/15 px-2.5 py-1">取前{rankingLimit}名</span>
           </div>
         </div>
         <div className="mt-3 flex flex-wrap gap-2 text-xs font-bold text-emerald-50/90">
@@ -145,7 +149,9 @@ export function SecondStageBracket({ data }: { data: SecondStageData }) {
                       {slot.slot}
                     </span>
                     {slot.sourceLabel ? (
-                      <span className="text-xs font-bold text-emerald-700">{slot.sourceLabel}</span>
+                      <span className="text-xs font-bold text-emerald-700" title={slot.sourceLabel}>
+                        {compactGroupRankLabel(slot.sourceLabel)}
+                      </span>
                     ) : null}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-right text-sm font-black text-slate-800">
@@ -158,14 +164,8 @@ export function SecondStageBracket({ data }: { data: SecondStageData }) {
 
           <section>
             <h3 className="mb-2 text-sm font-black text-slate-900">排位赛交叉对阵</h3>
-            <SecondStageCrossBracket matches={data.matches ?? []} rankingMode={rankingMode} variant="light" />
+            <SecondStageCrossBracket matches={data.matches ?? []} rankingLimit={rankingLimit} variant="light" />
           </section>
-
-          {rankingMode === 'TOP_6' ? (
-            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800">
-              本项目仅取前6名，不进行第7、第8名排位赛。
-            </p>
-          ) : null}
 
           <section>
             <h3 className="mb-2 text-sm font-black text-slate-900">最终排名</h3>

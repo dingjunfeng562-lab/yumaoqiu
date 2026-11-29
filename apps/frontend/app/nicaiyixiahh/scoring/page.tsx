@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import dayjs from 'dayjs';
-import { Alert, Button, Card, Empty, InputNumber, Modal, Select, Space, Table, Tag, Typography, message } from 'antd';
+import { Alert, Button, Card, Empty, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography, message } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { apiFetch } from '@/lib/api';
 import { roundCn } from '@/lib/round';
@@ -116,6 +116,8 @@ function formatTime(value?: string | null) {
   return value ? dayjs(value).format('YYYY-MM-DD HH:mm') : '待排时间';
 }
 
+type RefereeCourtsData = { scanAllCourts: boolean; venues: Array<{ id: string; name: string }>; referees: Array<{ id: string; username: string | null; venueIds: string[] }> };
+
 export default function AdminScoringPage() {
   const { data: session } = useSession();
   const token = session?.user?.accessToken;
@@ -123,6 +125,8 @@ export default function AdminScoringPage() {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [users, setUsers] = useState<UserItem[]>([]);
   const [selectedTournamentId, setSelectedTournamentId] = useState('');
+  const [courtAssign, setCourtAssign] = useState<RefereeCourtsData | null>(null);
+  const [courtSaving, setCourtSaving] = useState('');
   const [selectedEventId, setSelectedEventId] = useState('');
   const [bracket, setBracket] = useState<BracketData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -176,6 +180,55 @@ export default function AdminScoringPage() {
       alive = false;
     };
   }, [token, selectedTournamentId]);
+
+  useEffect(() => {
+    if (!token || !selectedTournamentId) return;
+    let alive = true;
+    apiFetch<RefereeCourtsData>(`/scoring/tournaments/${selectedTournamentId}/referee-courts`, { token })
+      .then((data) => { if (alive) setCourtAssign(data); })
+      .catch(() => { if (alive) setCourtAssign(null); });
+    return () => { alive = false; };
+  }, [token, selectedTournamentId]);
+
+  async function saveScanScope(scanAllCourts: boolean) {
+    if (!token) return;
+    try {
+      const data = await apiFetch<RefereeCourtsData>(`/scoring/tournaments/${selectedTournamentId}/referee-scan-scope`, {
+        method: 'PUT', token, body: JSON.stringify({ scanAllCourts }),
+      });
+      setCourtAssign(data);
+      message.success(scanAllCourts ? '已开启：扫码即可执裁全部场地' : '已关闭：裁判只能执裁分配的场地');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '保存失败');
+    }
+  }
+
+  async function revokeGrant(userId: string) {
+    if (!token) return;
+    try {
+      const data = await apiFetch<RefereeCourtsData>(`/scoring/tournaments/${selectedTournamentId}/referee-grants/${userId}`, { method: 'DELETE', token });
+      setCourtAssign(data);
+      message.success('已解除该裁判的赛事授权');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '解除授权失败');
+    }
+  }
+
+  async function saveRefereeCourts(userId: string, venueIds: string[]) {
+    if (!token) return;
+    setCourtSaving(userId);
+    try {
+      const data = await apiFetch<RefereeCourtsData>(`/scoring/tournaments/${selectedTournamentId}/referee-courts/${userId}`, {
+        method: 'PUT', token, body: JSON.stringify({ venueIds }),
+      });
+      setCourtAssign(data);
+      message.success('裁判场地已保存');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '保存裁判场地失败');
+    } finally {
+      setCourtSaving('');
+    }
+  }
 
   async function loadBracket() {
     if (!token || !selectedEventId) return;
@@ -315,6 +368,43 @@ export default function AdminScoringPage() {
           name={tournaments.find((item) => item.id === selectedTournamentId)?.name}
         />
         </div>
+      </Card>
+
+      <Card
+        style={{ marginBottom: 16 }}
+        title="裁判场地分配"
+        extra={<Space>
+          <Typography.Text type="secondary">开启：扫码授权后即可执裁全部场地；关闭：只能执裁下方分配的场地</Typography.Text>
+          <Switch
+            checked={courtAssign?.scanAllCourts ?? true}
+            checkedChildren="扫码看全部"
+            unCheckedChildren="按分配"
+            onChange={(checked) => void saveScanScope(checked)}
+          />
+        </Space>}
+      >
+        {!courtAssign ? <Typography.Text type="secondary">当前赛事还没有裁判或场地</Typography.Text> : courtAssign.referees.length === 0 ? (
+          <Typography.Text type="secondary">该赛事还没有裁判扫码授权；裁判扫码授权后这里才会出现，再给他选场地。</Typography.Text>
+        ) : (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            {courtAssign.referees.map((referee) => (
+              <div key={referee.id} className="flex flex-wrap items-center gap-3">
+                <span style={{ width: 140, fontWeight: 600 }}>{referee.username ?? referee.id}</span>
+                <Select
+                  mode="multiple"
+                  style={{ minWidth: 320, flex: 1 }}
+                  placeholder="选择该裁判负责的场地（不选=不限制）"
+                  value={referee.venueIds}
+                  options={courtAssign.venues.map((venue) => ({ value: venue.id, label: venue.name }))}
+                  onChange={(value) => void saveRefereeCourts(referee.id, value as string[])}
+                  loading={courtSaving === referee.id}
+                />
+                <Tag color={referee.venueIds.length ? 'green' : 'default'}>{referee.venueIds.length ? `已分配 ${referee.venueIds.length} 个场地` : '未分配'}</Tag>
+                <Button size="small" danger onClick={() => void revokeGrant(referee.id)}>解除授权</Button>
+              </div>
+            ))}
+          </Space>
+        )}
       </Card>
 
       <MatchSignaturePanel

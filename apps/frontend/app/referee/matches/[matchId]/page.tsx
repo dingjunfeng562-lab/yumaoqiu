@@ -87,21 +87,25 @@ type PreMatchSetup = {
   side1CourtSide: CourtSide;
 };
 
+type SavedPreMatchSetup = { claimKey: string; setup: PreMatchSetup };
+
 const preMatchSetupStorageKey = (matchId: string) => `referee:match-setup:${matchId}`;
 
-function readPreMatchSetup(matchId: string): PreMatchSetup | null {
+function readPreMatchSetup(matchId: string, claimKey: string): SavedPreMatchSetup | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.sessionStorage.getItem(preMatchSetupStorageKey(matchId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PreMatchSetup>;
+    const saved = JSON.parse(raw) as Partial<SavedPreMatchSetup> | null;
+    const setup = saved?.setup;
     if (
-      (parsed.servingSide === 1 || parsed.servingSide === 2) &&
-      (parsed.serverPlayerIndex === 1 || parsed.serverPlayerIndex === 2) &&
-      (parsed.receiverPlayerIndex === 1 || parsed.receiverPlayerIndex === 2) &&
-      (parsed.side1CourtSide === 'left' || parsed.side1CourtSide === 'right')
+      saved?.claimKey === claimKey && setup &&
+      (setup.servingSide === 1 || setup.servingSide === 2) &&
+      (setup.serverPlayerIndex === 1 || setup.serverPlayerIndex === 2) &&
+      (setup.receiverPlayerIndex === 1 || setup.receiverPlayerIndex === 2) &&
+      (setup.side1CourtSide === 'left' || setup.side1CourtSide === 'right')
     ) {
-      return parsed as PreMatchSetup;
+      return { claimKey, setup };
     }
   } catch {
     // 存储被禁用或内容损坏时当作没设置过。
@@ -109,10 +113,10 @@ function readPreMatchSetup(matchId: string): PreMatchSetup | null {
   return null;
 }
 
-function writePreMatchSetup(matchId: string, setup: PreMatchSetup) {
+function writePreMatchSetup(matchId: string, saved: SavedPreMatchSetup) {
   if (typeof window === 'undefined') return;
   try {
-    window.sessionStorage.setItem(preMatchSetupStorageKey(matchId), JSON.stringify(setup));
+    window.sessionStorage.setItem(preMatchSetupStorageKey(matchId), JSON.stringify(saved));
   } catch {
     // 隐私模式下写入失败不影响本次操作。
   }
@@ -153,6 +157,7 @@ type PendingRefereeAction =
 type ScoreState = {
   id: string;
   referee?: { id: string; username?: string | null } | null;
+  refereeClaimExpiresAt?: string | null;
   /** 赛事开启了「比赛结束需签字」：结束、弃权、退赛、黑牌前先让胜方和裁判签字。 */
   signatureRequired?: boolean;
   /** 本场电子比分单的签字时间；没签过为 null。 */
@@ -187,6 +192,13 @@ type ScoreState = {
   side2?: MatchSide | null;
   side1Games: number;
   side2Games: number;
+  /** 赛事审核状态：不是 APPROVED 时不能记分。 */
+  tournamentApprovalStatus?: string | null;
+  /** 团体制：CHASE 表示追分赛（累计分制）。 */
+  teamCompetitionFormat?: string | null;
+  teamMatchId?: string | null;
+  chaseTarget?: number | null;
+  cumulative?: { side1: number; side2: number };
   games: GameScore[];
   currentGame?: GameScore | null;
   servingState?: ServingState | null;
@@ -550,6 +562,7 @@ export default function RefereeScoringPage() {
   const token = session?.user?.accessToken;
   const [messageApi, messageHolder] = message.useMessage();
   const [score, setScore] = useState<ScoreState | null>(null);
+  // 团体赛（含追分赛）直接用这张单项赛记分页；累计分/局由后端换算。
   const [accessRevoked, setAccessRevoked] = useState(false);
   const newestScoreAt = useRef(0);
   const [loading, setLoading] = useState(false);
@@ -565,7 +578,7 @@ export default function RefereeScoringPage() {
   // 赛事要求签字时，结束类操作先进签字流程；这里记下签完要提交的是哪种结束。
   const [signingRequest, setSigningRequest] = useState<SigningRequest | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
-  const [preMatchSetup, setPreMatchSetup] = useState<PreMatchSetup | null>(null);
+  const [savedPreMatchSetup, setSavedPreMatchSetup] = useState<SavedPreMatchSetup | null>(null);
   const [startServingSide, setStartServingSide] = useState<1 | 2 | null>(null);
   const [startServerPlayerIndex, setStartServerPlayerIndex] = useState<PlayerIndex | null>(null);
   const [startReceiverPlayerIndex, setStartReceiverPlayerIndex] = useState<PlayerIndex | null>(null);
@@ -589,6 +602,8 @@ export default function RefereeScoringPage() {
     setScore(nextScore);
   }, []);
   const noLongerAssigned = access.ready && !!score && !access.can('SCORING') && score.referee?.id !== session?.user?.id;
+  const claimKey = score?.id === matchId ? `${matchId}:${score.refereeClaimExpiresAt ?? score.referee?.id ?? ''}` : null;
+  const preMatchSetup = savedPreMatchSetup?.claimKey === claimKey ? savedPreMatchSetup.setup : null;
 
   const winnerName = useMemo(() => {
     if (!score?.winnerSide) return '';
@@ -668,6 +683,13 @@ export default function RefereeScoringPage() {
     setSetupOpen(true);
   }
 
+  function persistPreMatchSetup(setup: PreMatchSetup) {
+    if (!claimKey) return;
+    const saved = { claimKey, setup };
+    setSavedPreMatchSetup(saved);
+    writePreMatchSetup(matchId, saved);
+  }
+
   /** 赛前设置只存在本机（sessionStorage），刷新不丢；开赛时随 /start 一起提交。 */
   function saveSetup() {
     if (!startServingSide || !startServerPlayerIndex || !startReceiverPlayerIndex) {
@@ -680,8 +702,7 @@ export default function RefereeScoringPage() {
       receiverPlayerIndex: startReceiverPlayerIndex,
       side1CourtSide: startSide1CourtSide,
     };
-    setPreMatchSetup(setup);
-    if (matchId) writePreMatchSetup(matchId, setup);
+    persistPreMatchSetup(setup);
     setSetupOpen(false);
   }
 
@@ -708,8 +729,7 @@ export default function RefereeScoringPage() {
       side1CourtSide: startSide1CourtSide,
     };
     if (!await postAction(`/matches/${matchId}/opening-setup`, setup)) return;
-    setPreMatchSetup(setup);
-    if (matchId) writePreMatchSetup(matchId, setup);
+    persistPreMatchSetup(setup);
     setSetupOpen(false);
     messageApi.success('赛前设置已更正');
   }
@@ -753,12 +773,12 @@ export default function RefereeScoringPage() {
     loadScore();
   }, [token, matchId]);
 
-  // 刷新页面 / 锁屏回来后恢复本机保存的赛前设置。
+  // 刷新后恢复本次执裁的赛前设置。超时重新接手会取得新的截止时间。
   useEffect(() => {
-    if (!matchId) return;
-    const saved = readPreMatchSetup(matchId);
-    if (saved) setPreMatchSetup(saved);
-  }, [matchId]);
+    if (!claimKey) return;
+    const saved = readPreMatchSetup(matchId, claimKey);
+    if (saved) setSavedPreMatchSetup(saved);
+  }, [matchId, claimKey]);
 
   // 比分越过决胜阈值后，自动弹窗请裁判确认结束比赛。
   // 后端此时保持 status=LIVE 并写入 winnerSide（pendingFinish=true），
@@ -895,7 +915,8 @@ export default function RefereeScoringPage() {
   const paused = live && Boolean(score.matchPaused);
   const busy = busyAction !== '';
   const courtSwapPrompt = live && !score.pendingFinish ? score.courtSwapPrompt ?? null : null;
-  const scoringLocked = !live || paused || Boolean(score.pendingFinish) || Boolean(courtSwapPrompt) || busy;
+  const pendingApproval = Boolean(score.tournamentApprovalStatus && score.tournamentApprovalStatus !== 'APPROVED');
+  const scoringLocked = !live || paused || Boolean(score.pendingFinish) || Boolean(courtSwapPrompt) || busy || pendingApproval;
   // 撤销不受「待确认结束」限制：正是要用它改回最后一分。
   const lastPointSide = lastPointSideOf(score);
   const undoLocked = !live || paused || busy || lastPointSide === null;
@@ -1155,6 +1176,12 @@ export default function RefereeScoringPage() {
         }}
       >
         <ConsoleHeader score={score} socketStatus={socketStatus} onOpenMore={() => setMoreOpen(true)} />
+        {pendingApproval && (
+          <div className="!mx-3 !mt-2">
+            <Alert type="warning" showIcon title="赛事待审核，暂不能记分"
+              description="该赛事还没有通过超级管理员审核；审核通过后即可开始记分，当前的编排、名单等设置都会保留。" />
+          </div>
+        )}
         <ScoreStrip score={score} leftSide={leftSideNo} rightSide={rightSideNo} />
         <CourtBoard
           score={score}
@@ -1575,6 +1602,8 @@ function ConsoleHeader({
 
 function ScoreStrip({ score, leftSide, rightSide }: { score: ScoreState; leftSide: 1 | 2; rightSide: 1 | 2 }) {
   const gamesWon = (side: 1 | 2) => (side === 1 ? score.side1Games : score.side2Games);
+  const chase = score.teamCompetitionFormat === 'CHASE';
+  const cumulative = (side: 1 | 2) => (side === 1 ? score.cumulative?.side1 ?? 0 : score.cumulative?.side2 ?? 0);
 
   return (
     <section className="grid shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center px-[1.2em] py-[0.35em]">
@@ -1586,6 +1615,9 @@ function ScoreStrip({ score, leftSide, rightSide }: { score: ScoreState; leftSid
           <p className="mt-[0.1em] whitespace-nowrap text-[clamp(1.6rem,7.5cqh,5.5rem)] font-black leading-none tabular-nums text-[#0B3B2C]">
             {gamesWon(leftSide)} : {gamesWon(rightSide)}
           </p>
+          {chase && <p className="!mt-1 whitespace-nowrap text-[0.85em] font-bold tabular-nums text-[#2F5D4C]">
+            累计 {cumulative(leftSide)} : {cumulative(rightSide)}{score.chaseTarget ? ` / ${score.chaseTarget}` : ''}
+          </p>}
         </div>
         <span aria-hidden className="my-[0.5em] w-px self-stretch bg-[#D3DACF]" />
       </div>

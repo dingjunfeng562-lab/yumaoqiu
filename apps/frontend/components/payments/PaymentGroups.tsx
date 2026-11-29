@@ -1,6 +1,7 @@
 'use client';
 
-import { Alert, Card, Empty, Image, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Empty, Image, Space, Table, Tag, Typography } from 'antd';
+import Link from 'next/link';
 import dayjs from 'dayjs';
 import { PAYMENT_STATUS_META, type PaymentGroupView, type PaymentItemView, uploadUrl, yuan } from '@/lib/payments';
 
@@ -11,7 +12,7 @@ export function paymentGroupState(group: PaymentGroupView): PaymentGroupState {
   if (group.items.every((item) => item.status === 'REJECTED')) return 'REJECTED';
   if (!group.required) return 'NOT_REQUIRED';
   if (group.items.every((item) => ['PAID', 'WAIVED', 'NOT_REQUIRED', 'REJECTED'].includes(item.status))) return 'SETTLED';
-  if (group.items.every((item) => item.status === 'PENDING_REVIEW')) return 'PENDING_REVIEW';
+  if (group.totalDue === 0 && group.items.some((item) => item.status === 'PENDING_REVIEW')) return 'PENDING_REVIEW';
   return 'DUE';
 }
 
@@ -26,7 +27,9 @@ export function PaymentItemsTable({ items }: { items: PaymentItemView[] }) {
       columns={[
         { title: '项目', dataIndex: 'itemName' },
         { title: '参赛方', dataIndex: 'name' },
-        { title: '金额', dataIndex: 'amount', width: 90, render: (value: number, row) => (['NOT_REQUIRED', 'REJECTED'].includes(row.status) ? '-' : yuan(value)) },
+        { title: '金额', dataIndex: 'amount', width: 90, render: (value: number, row) => (
+          ['NOT_REQUIRED', 'REJECTED'].includes(row.status) || (row.status === 'PAID' && value === 0 && row.note) ? '-' : yuan(value)
+        ) },
         {
           title: '状态',
           dataIndex: 'status',
@@ -34,7 +37,9 @@ export function PaymentItemsTable({ items }: { items: PaymentItemView[] }) {
           render: (value: PaymentItemView['status'], row) => (
             <Space orientation="vertical" size={0}>
               <Tag color={PAYMENT_STATUS_META[value].color}>{PAYMENT_STATUS_META[value].label}</Tag>
-              {row.note ? <Typography.Text type="danger" style={{ fontSize: 12 }}>原因：{row.note}</Typography.Text> : null}
+              {row.note ? <Typography.Text type={value === 'PAID' ? 'secondary' : 'danger'} style={{ fontSize: 12 }}>
+                {value === 'PAID' ? row.note : `原因：${row.note}`}
+              </Typography.Text> : null}
               {row.paidAt && value === 'PAID' ? (
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>{dayjs(row.paidAt).format('YYYY/MM/DD HH:mm')}</Typography.Text>
               ) : null}
@@ -54,7 +59,9 @@ const STATE_TAGS: Record<PaymentGroupState, { color?: string; label: string }> =
   DUE: { color: 'orange', label: '待缴费' },
 };
 
-export function PaymentGroupCard({ group, showCompetition = true }: { group: PaymentGroupView; showCompetition?: boolean }) {
+export function PaymentGroupCard({ group, showCompetition = true, checkoutLink = false }: {
+  group: PaymentGroupView; showCompetition?: boolean; checkoutLink?: boolean;
+}) {
   const state = paymentGroupState(group);
   return (
     <Card
@@ -64,6 +71,11 @@ export function PaymentGroupCard({ group, showCompetition = true }: { group: Pay
     >
       <Space orientation="vertical" size={12} style={{ width: '100%' }}>
         <PaymentItemsTable items={group.items} />
+        {checkoutLink && group.totalDue > 0 ? (
+          <Link href={`/competitions/${encodeURIComponent(group.competitionId)}/payment?group=${encodeURIComponent(group.groupId ?? '')}`}>
+            <Button type="primary">去缴费</Button>
+          </Link>
+        ) : null}
         {state === 'REJECTED' ? (
           <Alert type="error" showIcon title="报名未通过审核，可修改信息后重新报名；如有疑问请联系组委会。" />
         ) : null}
@@ -92,11 +104,13 @@ export function PaymentGroupCard({ group, showCompetition = true }: { group: Pay
   );
 }
 
-export function PaymentGroupList({ groups, emptyText = '暂无报名记录' }: { groups: PaymentGroupView[]; emptyText?: string }) {
+export function PaymentGroupList({ groups, emptyText = '暂无报名记录', checkoutLink = false }: {
+  groups: PaymentGroupView[]; emptyText?: string; checkoutLink?: boolean;
+}) {
   if (!groups.length) return <Empty description={emptyText} />;
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-      {groups.map((group) => <PaymentGroupCard key={`${group.competitionId}:${group.groupId ?? group.entrantType}`} group={group} />)}
+      {groups.map((group) => <PaymentGroupCard key={`${group.competitionId}:${group.groupId ?? group.entrantType}`} group={group} checkoutLink={checkoutLink} />)}
     </Space>
   );
 }

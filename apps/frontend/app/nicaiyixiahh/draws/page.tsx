@@ -46,6 +46,7 @@ import {
   type KnockoutBracketData,
 } from '@/components/bracket/KnockoutBracket';
 import { SecondStageBracket, type SecondStageData } from '@/components/bracket/SecondStageBracket';
+import { compactGroupRankLabel, SECOND_STAGE_MAX_RANK, secondStageRankingLimit } from '@/lib/second-stage-ranking';
 import { DrawSwapModal } from '@/components/DrawSwapModal';
 import TeamCompetitionGroups from '@/components/TeamCompetitionGroups';
 import ClearResultsButton from '@/components/ClearResultsButton';
@@ -84,6 +85,10 @@ const CIRCLED_SEEDS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '
 const SECOND_STAGE_SLOT_CODES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 // 选中此哨兵值或留空，表示该 A-H 签位轮空（无选手）。
 const SECOND_STAGE_BYE = '__BYE__';
+const TOMATO_CUP_WOMENS_SINGLES_EVENT_ID = 'cmwczfqvr00mk0164kxrm9owi';
+const TOMATO_CUP_WOMENS_SINGLES_CROSS = [
+  ['A', 1], ['C', 2], ['C', 1], ['A', 2], ['B', 1], ['D', 2], ['D', 1], ['B', 2],
+] as const;
 
 interface Tournament {
   id: string;
@@ -469,9 +474,11 @@ function sideName(registration?: Registration | null) {
 
 function affiliation(registration?: Registration | null) {
   if (!registration) return '';
-  return registration.player2
-    ? `${registration.player1.affiliation} / ${registration.player2.affiliation}`
-    : registration.player1.affiliation;
+  // 双打两人同单位只写一次，与秩序册、对阵图导出 PNG 的写法一致。
+  const units = [registration.player1.affiliation, registration.player2?.affiliation]
+    .map((unit) => unit?.trim() ?? '')
+    .filter(Boolean);
+  return [...new Set(units)].join(' / ');
 }
 
 // 字母编号 A=1…Z=26、AA=27；数字编号按数值（2组 在 10组 前）。与后端 groupCodeSortValue 一致。
@@ -566,11 +573,11 @@ function toSkeletonBracketData(
     id: `${data.event.id}-skeleton`,
     tournamentId: data.event.tournamentId,
     title: `${EVENT_TYPE_LABELS[data.event.type] ?? data.event.type} 淘汰赛预览`,
-    subtitle: `${skeleton.bracketSize} 签 · 出线 ${skeleton.participants.filter((item) => !item.isBye).length} 人 · 签位为「X组第N名」，小组赛全部结束后按此签表自动生成`,
+    subtitle: `${skeleton.bracketSize} 签 · 出线 ${skeleton.participants.filter((item) => !item.isBye).length} 人 · 小组赛全部结束后按此签表自动生成`,
     participants: skeleton.participants.map((item) => ({
       id: item.id,
       position: item.position,
-      name: item.name,
+      name: compactGroupRankLabel(item.name),
       isBye: item.isBye,
     })),
     matches: skeleton.matches
@@ -654,7 +661,7 @@ function BracketRenderer({ data }: { data?: BracketData | null }) {
             </Col>
           ))}
         </Row>
-        {format === 'GROUP_PLUS_KNOCKOUT_STD' && (data.rounds.length || data.knockoutSkeleton) ? (
+        {(format === 'GROUP_PLUS_KNOCKOUT_STD' || format === 'GROUP_PLUS_KNOCKOUT') && (data.rounds.length || data.knockoutSkeleton) ? (
           <>
             <Typography.Title level={5} style={{ margin: '8px 0 0' }}>
               {data.rounds.length ? '淘汰赛对阵' : '淘汰赛对阵（预览：小组赛全部结束后按此签表自动生成）'}
@@ -702,6 +709,8 @@ export default function DrawsPage() {
   const [rejectingRequest, setRejectingRequest] = useState<RedrawRequestItem | null>(null);
   const [rejectForm] = Form.useForm();
   const [secondStageForm] = Form.useForm();
+  const draftRankingLimit = Form.useWatch<number>('rankingLimit', secondStageForm);
+  const [confirmingSecondStage, setConfirmingSecondStage] = useState(false);
   const [teamCompetitions, setTeamCompetitions] = useState<TeamCompetitionOption[]>([]);
   const [selectedTeamCompetitionId, setSelectedTeamCompetitionId] = useState('');
   const [teamCompetitionTeams, setTeamCompetitionTeams] = useState<TeamCompetitionTeam[]>([]);
@@ -738,10 +747,10 @@ export default function DrawsPage() {
   const hasOfficialQualifiers = isStandardSecondStageFormat && standardEligibleEntrants.length > 0;
   const secondStageCandidates = useMemo(() => {
     if (isStandardSecondStageFormat && standardEligibleEntrants.length > 0) {
-      return standardEligibleEntrants.map((entrant) => ({
-        value: entrant.playerId,
-        label: `${entrant.playerName ?? '待定'} · ${entrant.group ?? '-'}组第${entrant.rank ?? '-'}名`,
-      }));
+      return standardEligibleEntrants.map((entrant) => {
+        const sourceLabel = compactGroupRankLabel(`${entrant.group ?? '-'}组第${entrant.rank ?? '-'}名`);
+        return { value: entrant.playerId, label: `${entrant.playerName ?? '待定'} · ${sourceLabel}` };
+      });
     }
     return visibleRegistrations.map((registration) => ({
       value: registration.id,
@@ -755,13 +764,28 @@ export default function DrawsPage() {
   const canConfirmSecondStage = secondStageCandidates.length >= 2 && !tooManyStandardQualifiers;
   const standardSecondStageAutoText =
     (selectedEvent?.qualifiersPerGroup ?? 2) <= 1 ? '随机补齐' : '按组别交叉补齐';
+  const tomatoCrossDraft = useMemo(() => {
+    if (selectedEventId !== TOMATO_CUP_WOMENS_SINGLES_EVENT_ID || visibleBracket?.event.id !== selectedEventId) return null;
+    const stage = visibleBracket.secondStage;
+    if (!stage || stage.kind || stage.status === 'FINISHED' || stage.matches?.some((match) => match.status !== 'PENDING')) return null;
+
+    const entrants = new Map((stage.eligibleEntrants ?? []).map((entrant) => [`${entrant.group}:${entrant.rank}`, entrant.playerId]));
+    const slots = TOMATO_CUP_WOMENS_SINGLES_CROSS.map(([group, rank], index) => ({
+      slot: SECOND_STAGE_SLOT_CODES[index],
+      playerId: entrants.get(`${group}:${rank}`),
+      sourceLabel: `${group}组第${rank}名`,
+    }));
+    if (slots.some((slot) => !slot.playerId) || new Set(slots.map((slot) => slot.playerId)).size !== slots.length) return null;
+    const savedSlots = new Map((stage.slots ?? []).map((slot) => [slot.slot, slot.playerId]));
+    return { slots, pending: slots.some((slot) => savedSlots.get(slot.slot) !== slot.playerId) };
+  }, [selectedEventId, visibleBracket]);
   const slotSourceLabelMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const slot of visibleBracket?.secondStage?.slots ?? []) {
-      if (slot.sourceLabel) map.set(slot.slot, slot.sourceLabel);
+    for (const slot of tomatoCrossDraft?.slots ?? visibleBracket?.secondStage?.slots ?? []) {
+      if (slot.sourceLabel) map.set(slot.slot, compactGroupRankLabel(slot.sourceLabel));
     }
     return map;
-  }, [visibleBracket?.secondStage?.slots]);
+  }, [tomatoCrossDraft, visibleBracket?.secondStage?.slots]);
   const secondStageStatus = String(
     visibleBracket?.secondStage?.secondStageStatus ?? visibleBracket?.secondStage?.status ?? 'NOT_STARTED',
   ).toUpperCase();
@@ -933,16 +957,16 @@ export default function DrawsPage() {
     const secondStage = visibleBracket?.secondStage;
     if (!secondStage) {
       secondStageForm.resetFields();
-      secondStageForm.setFieldsValue({ rankingMode: 'TOP_8' });
+      secondStageForm.setFieldsValue({ rankingLimit: SECOND_STAGE_MAX_RANK });
       return;
     }
     secondStageForm.setFieldsValue({
-      rankingMode: secondStage.rankingMode ?? 'TOP_8',
+      rankingLimit: secondStageRankingLimit(secondStage),
       slots: Object.fromEntries(
-        (secondStage.slots ?? []).map((slot) => [slot.slot, slot.playerId ?? undefined]),
+        (tomatoCrossDraft?.slots ?? secondStage.slots ?? []).map((slot) => [slot.slot, slot.playerId ?? undefined]),
       ),
     });
-  }, [secondStageForm, visibleBracket?.secondStage]);
+  }, [secondStageForm, tomatoCrossDraft, visibleBracket?.secondStage]);
 
   async function handleAddRegistration() {
     const values = await registrationForm.validateFields();
@@ -1122,19 +1146,21 @@ export default function DrawsPage() {
   }
 
   async function handleConfirmSecondStage() {
-    if (!token || !selectedEventId) return;
-    const values = await secondStageForm.validateFields();
+    if (!token || !selectedEventId || confirmingSecondStage) return;
+    const values = await secondStageForm.validateFields().catch(() => null);
+    if (!values) return;
     const slots = SECOND_STAGE_SLOT_CODES.map((slot) => {
       const value = values.slots?.[slot];
       // 留空或选“轮空”哨兵 → 该签位无选手（轮空）。
       return { slot, entrantId: value && value !== SECOND_STAGE_BYE ? value : null };
     });
+    setConfirmingSecondStage(true);
     try {
       await apiFetch(`/events/${selectedEventId}/second-stage/confirm`, {
         method: 'POST',
         token,
         body: JSON.stringify({
-          rankingMode: values.rankingMode ?? 'TOP_8',
+          rankingLimit: values.rankingLimit,
           slots,
         }),
       });
@@ -1148,6 +1174,8 @@ export default function DrawsPage() {
       );
     } catch (error) {
       message.error(error instanceof Error ? error.message : '第二阶段生成失败');
+    } finally {
+      setConfirmingSecondStage(false);
     }
   }
 
@@ -1323,6 +1351,10 @@ export default function DrawsPage() {
               placeholder="选择赛事"
               value={selectedTournamentId || undefined}
               onChange={setSelectedTournamentId}
+              showSearch
+              optionFilterProp="label"
+              listHeight={420}
+              filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.trim().toLowerCase())}
               options={tournaments.map((t) => ({ value: t.id, label: t.name }))}
             />
           </Col>
@@ -1332,6 +1364,9 @@ export default function DrawsPage() {
               placeholder="选择单项"
               value={selectedEventId || undefined}
               onChange={setSelectedEventId}
+              showSearch
+              optionFilterProp="label"
+              listHeight={420}
               options={events.map((event) => ({
                 value: event.id,
                 label: event.mixHostId
@@ -1637,7 +1672,7 @@ export default function DrawsPage() {
                           : '分组方式：裁判手动指定；签位来源：组委会手动安排。'}
                       </Typography.Text>
                     </div>
-                    <Button type="primary" icon={<TrophyOutlined />} onClick={handleConfirmSecondStage} disabled={!selectedEventId || !canConfirmSecondStage}>
+                    <Button type="primary" icon={<TrophyOutlined />} onClick={handleConfirmSecondStage} loading={confirmingSecondStage} disabled={!selectedEventId || !canConfirmSecondStage}>
                       确认生成第二阶段
                     </Button>
                   </div>
@@ -1646,24 +1681,24 @@ export default function DrawsPage() {
                     showIcon
                     style={{ marginBottom: 12 }}
                     message={
-                      isStandardSecondStageFormat
+                      tomatoCrossDraft
+                        ? tomatoCrossDraft.pending ? 'A/C、B/D 交叉签位已预填，待人工确认' : 'A/C、B/D 交叉签位'
+                        : isStandardSecondStageFormat
                         ? `可手动指定 A-H；不指定时${standardSecondStageAutoText}`
                         : '请手动指定 A-H 签位（可留空＝轮空）'
                     }
                     description={
-                      isStandardSecondStageFormat
-                        ? '取每组第一时随机排入 A-H；取每组前二时按 A组第一 vs B组第二、A组第二 vs B组第一 这类交叉规则生成。首轮负者进入 5-8 名争夺区；排名范围可设置为取前6名或取前8名。'
-                        : '确认后会生成 A vs B、C vs D、E vs F、G vs H，并按 TOP_6 / TOP_8 自动准备后续排位赛。签位可留空或选“轮空”（至少需 2 名选手），轮空位的对手不战自动晋级。重新抽签会清空已指定的 A-H 签位，需重新指定。'
+                      tomatoCrossDraft
+                        ? '首轮为 A1 对 C2、C1 对 A2、B1 对 D2、D1 对 B2。下方对阵图显示当前正式签表。'
+                        : isStandardSecondStageFormat
+                        ? '取每组第一时随机排入 A-H；取每组前二时交叉排入 A-H，例如 A 组第一对 B 组第二。'
+                        : '确认后会生成 A vs B、C vs D、E vs F、G vs H。签位可留空或选“轮空”（至少需 2 名选手）。重新抽签后需重新指定签位。'
                     }
                   />
-                  <Form form={secondStageForm} layout="vertical" initialValues={{ rankingMode: 'TOP_8' }}>
-                    <Form.Item name="rankingMode" label="排名范围" rules={[{ required: true, message: '请选择排名范围' }]}>
-                      <Select
-                        options={[
-                          { value: 'TOP_8', label: '取前8名' },
-                          { value: 'TOP_6', label: '取前6名' },
-                        ]}
-                      />
+                  <Form form={secondStageForm} layout="vertical" initialValues={{ rankingLimit: SECOND_STAGE_MAX_RANK }}>
+                    <Form.Item name="rankingLimit" label="取前几名" extra="按输入名次生成所需排位赛，比赛开打后不可重新生成。"
+                      rules={[{ required: true, type: 'integer', min: 1, max: SECOND_STAGE_MAX_RANK, message: '请输入 1 到 8 的整数' }]}>
+                      <InputNumber min={1} max={SECOND_STAGE_MAX_RANK} step={1} style={{ width: 120 }} />
                     </Form.Item>
                     <Row gutter={[12, 0]}>
                       {SECOND_STAGE_SLOT_CODES.map((slot) => (
@@ -1693,7 +1728,10 @@ export default function DrawsPage() {
                   </Form>
                   {visibleBracket?.secondStage ? (
                     <div style={{ marginTop: 8 }}>
-                      <SecondStageBracket data={visibleBracket.secondStage} />
+                      <SecondStageBracket data={secondStageConfirmed || !Number.isInteger(draftRankingLimit)
+                        || draftRankingLimit < 1 || draftRankingLimit > SECOND_STAGE_MAX_RANK
+                        ? visibleBracket.secondStage
+                        : { ...visibleBracket.secondStage, rankingLimit: draftRankingLimit }} />
                       <Alert
                         type={secondStageConfirmed ? 'success' : 'warning'}
                         showIcon

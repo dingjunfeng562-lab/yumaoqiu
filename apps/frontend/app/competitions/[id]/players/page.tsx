@@ -73,6 +73,27 @@ type PlayersResponse = {
   groups: Record<EventGroupKey, Player[]>;
 };
 
+// 团体赛名单：一个团体赛（TeamCompetition）下所有代表队的队员。
+// 字段来自 GET /competitions/:id/team-rosters（公开接口，只有姓名和性别）。
+type TeamMember = { name: string; gender: string | null };
+type TeamRow = {
+  id: string;
+  name: string;
+  affiliation?: string;
+  groupName: string | null;
+  members: TeamMember[];
+};
+type TeamRoster = {
+  id: string;
+  name: string;
+  /** 所属报名组别；前台按组别分组显示。 */
+  groupLabel?: string | null;
+  format?: string;
+  groupCount?: number | null;
+  advancePerGroup?: number | null;
+  teams: TeamRow[];
+};
+
 // 一个项目的名单；shown 是按搜索词过滤后的部分（没搜索时等于 players）。
 type EventList = {
   id: string;
@@ -89,6 +110,8 @@ type GroupList = {
   name: string;
   detail: string;
   events: EventList[];
+  /** 该组别下的团体赛（同单项一样放在左栏，点开看代表队名单）。 */
+  teams: TeamRoster[];
 };
 
 type Person = { name: string; genderLabel?: string; unit?: string; phone?: string };
@@ -108,7 +131,7 @@ function eventTitle(option: EventOption, fallback: string) {
   return label || fallback;
 }
 
-function buildGroups(competition: Competition | null, data: PlayersResponse | null): GroupList[] {
+function buildGroups(competition: Competition | null, data: PlayersResponse | null, rosters: TeamRoster[] = []): GroupList[] {
   const options = competition?.eventOptions ?? [];
   if (options.length) {
     const groups = new Map<string, GroupList>();
@@ -118,7 +141,7 @@ function buildGroups(competition: Competition | null, data: PlayersResponse | nu
       const key = option.groupLabel?.trim() ?? '';
       let group = groups.get(key);
       if (!group) {
-        group = { key, label: key, ...splitGroupLabel(key), events: [] };
+        group = { key, label: key, ...splitGroupLabel(key), events: [], teams: [] };
         groups.set(key, group);
       }
       const players = data?.eventGroups?.find((item) => item.eventId === option.id)?.players
@@ -131,6 +154,18 @@ function buildGroups(competition: Competition | null, data: PlayersResponse | nu
         shown: players,
       });
     }
+    // 团体赛在左栏单独成一块（和小学组、初中组同级），不挂到报名组别下面。
+    const teamList = rosters.filter((roster) => roster.teams?.length);
+    if (teamList.length) {
+      groups.set('__teams', {
+        key: '__teams',
+        label: '团体赛',
+        name: '团体赛',
+        detail: '',
+        events: [],
+        teams: teamList,
+      });
+    }
     return [...groups.values()];
   }
 
@@ -141,6 +176,7 @@ function buildGroups(competition: Competition | null, data: PlayersResponse | nu
     label: '',
     name: '',
     detail: '',
+    teams: [],
     events: EVENT_GROUPS.map((group) => {
       const players = data.groups?.[group.key] ?? [];
       return { id: group.type, title: group.fallbackTitle, isDoubles: DOUBLES_TYPES.has(group.type), players, shown: players };
@@ -171,6 +207,7 @@ export default function CompetitionPlayersPage() {
   const id = params?.id;
   const [competition, setCompetition] = useState<Competition | null>(null);
   const [data, setData] = useState<PlayersResponse | null>(null);
+  const [teamRosters, setTeamRosters] = useState<TeamRoster[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
@@ -187,18 +224,21 @@ export default function CompetitionPlayersPage() {
       setLoading(true);
       setError('');
       try {
-        const [competitionRes, playersRes] = await Promise.all([
+        const [competitionRes, playersRes, rostersRes] = await Promise.all([
           fetch(`${API_BASE}/competitions/${id}`, { cache: 'no-store' }),
           fetch(`${API_BASE}/competitions/${id}/players`, { cache: 'no-store' }),
+          fetch(`${API_BASE}/competitions/${id}/team-rosters`, { cache: 'no-store' }),
         ]);
         if (!competitionRes.ok || !playersRes.ok) throw new Error('选手列表加载失败');
-        const [competitionData, playersData] = await Promise.all([
+        const [competitionData, playersData, rostersData] = await Promise.all([
           competitionRes.json(),
           playersRes.json(),
+          rostersRes.json().catch(() => []),
         ]);
         if (!alive) return;
         setCompetition(competitionData);
         setData(playersData);
+        setTeamRosters(Array.isArray(rostersData) ? rostersData : []);
       } catch (err) {
         if (alive) setError(err instanceof Error ? err.message : '选手列表加载失败');
       } finally {
@@ -211,7 +251,7 @@ export default function CompetitionPlayersPage() {
     };
   }, [id]);
 
-  const groups = useMemo(() => buildGroups(competition, data), [competition, data]);
+  const groups = useMemo(() => buildGroups(competition, data, teamRosters), [competition, data, teamRosters]);
   const q = query.trim().toLowerCase();
   const shownGroups = useMemo(
     () => (q
@@ -228,12 +268,19 @@ export default function CompetitionPlayersPage() {
   const matchedEntries = allEvents.reduce((sum, item) => sum + item.event.shown.length, 0);
   const matchedEvents = allEvents.filter((item) => item.event.shown.length > 0).length;
   // 选中的项目；没选过（或选中的不存在）时取第一个有人的项目。
-  const active = allEvents.find((item) => item.event.id === selectedEventId)
-    ?? allEvents.find((item) => item.event.shown.length > 0)
-    ?? allEvents[0]
-    ?? null;
+  const groupTeamsList = shownGroups.flatMap((group) => group.teams.map((roster) => ({ group, roster })));
+  const explicitTeam = groupTeamsList.find((item) => `team:${item.roster.id}` === selectedEventId) ?? null;
+  // 没有单项名单、也没手动选过时，默认打开第一个团体赛。
+  const activeTeam = explicitTeam
+    ?? (selectedEventId || allEvents.some((item) => item.event.shown.length > 0) ? null : groupTeamsList[0] ?? null);
+  const active = activeTeam
+    ? null
+    : allEvents.find((item) => item.event.id === selectedEventId)
+      ?? allEvents.find((item) => item.event.shown.length > 0)
+      ?? allEvents[0]
+      ?? null;
   const registrationOpen = competition?.status === 'REGISTRATION_OPEN';
-  const showLayout = totalEntries > 0 && Boolean(active);
+  const showLayout = (totalEntries > 0 && Boolean(active)) || Boolean(activeTeam) || groupTeamsList.length > 0;
 
   // 左栏固定：名单翻过屏幕顶部后，把左栏钉在屏幕上方；名单到底时左栏跟着名单底部走。
   // 不能用 CSS sticky：globals.css 给 html 和 body 都设了 overflow-x: hidden，sticky 不会生效
@@ -292,18 +339,15 @@ export default function CompetitionPlayersPage() {
     if (top < PIN_TOP) window.scrollTo({ top: window.scrollY + top - PIN_TOP, behavior: 'instant' });
   }
 
+  // 团体赛名单：有队伍数据时，选手名单页里就能切过去看，不用另开页面。
+  const hasTeams = teamRosters.some((row) => (row.teams?.length ?? 0) > 0);
+
   return (
-    <PortalFeaturePage
-      activeHref="/competitions"
-      eyebrow="Players"
-      title="参赛选手列表"
-      description="这里只展示当前赛事中已通过管理员审核的报名人员，待审核和已驳回报名不会出现在这里。"
-      back={{ href: `/competitions/${id}`, label: '赛事主页' }}
-    >
+    <PortalFeaturePage activeHref="/competitions" title="参赛选手列表" hideHero>
       <div className="mb-4 flex flex-col gap-4 sm:mb-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <h2 className="text-xl font-black text-slate-950 sm:text-2xl">{competition?.title ?? '赛事选手'}</h2>
-          <p className="mt-1 text-sm font-semibold text-slate-500">
+          <h2 className="text-2xl font-black leading-tight text-slate-950 sm:text-3xl">{competition?.title ?? '赛事选手'}</h2>
+          <p className="mt-1 text-sm font-semibold text-slate-500 sm:text-base">
             {competition?.location || '地点待公布'}
           </p>
         </div>
@@ -327,10 +371,12 @@ export default function CompetitionPlayersPage() {
         <div className="rounded-lg border border-red-200 bg-red-50 p-8 text-sm font-bold text-red-600">
           {error}
         </div>
-      ) : totalEntries > 0 && active ? (
+      ) : (
         <>
+          {showLayout ? (
+            <>
           <div className="mb-3 flex flex-col gap-2 sm:mb-4 sm:flex-row sm:items-center sm:gap-4">
-            <label className="relative block w-full sm:max-w-sm">
+            <label className="relative block w-full sm:max-w-md">
               <span className="sr-only">搜索选手</span>
               <svg
                 viewBox="0 0 24 24"
@@ -349,7 +395,7 @@ export default function CompetitionPlayersPage() {
                 value={query}
                 onChange={(event) => handleQueryChange(event.target.value)}
                 placeholder="搜索姓名、单位或手机尾号"
-                className="h-11 w-full rounded-lg border border-blue-100 bg-white pl-10 pr-3 text-base font-semibold text-slate-900 shadow-sm placeholder:font-medium placeholder:text-slate-400 focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                className="h-12 w-full rounded-lg border border-blue-100 bg-white pl-10 pr-3 text-base font-semibold text-slate-900 shadow-sm placeholder:font-medium placeholder:text-slate-400 focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-100"
               />
             </label>
             {q ? (
@@ -388,7 +434,22 @@ export default function CompetitionPlayersPage() {
                     const groupName = group.name || (shownGroups.length > 1 ? '其他项目' : '');
                     const divider = groupIndex > 0 ? 'border-t border-blue-50' : '';
                     // 只有一个项目的组别合成一项：组别名 + 小字项目名。
-                    if (groupName && group.events.length === 1) {
+                    if (groupName && group.events.length === 0 && group.teams.length === 1) {
+                      const roster = group.teams[0];
+                      return (
+                        <div key={group.key} className={divider}>
+                          <SideButton
+                            label={groupName}
+                            sub={`${roster.teams.length} 队`}
+                            count={roster.teams.length}
+                            searching={Boolean(q)}
+                            active={activeTeam?.roster.id === roster.id}
+                            onClick={() => selectEvent(`team:${roster.id}`)}
+                          />
+                        </div>
+                      );
+                    }
+                    if (groupName && group.events.length === 1 && group.teams.length === 0) {
                       const event = group.events[0];
                       return (
                         <div key={group.key} className={divider}>
@@ -398,7 +459,7 @@ export default function CompetitionPlayersPage() {
                             detail={group.detail}
                             count={q ? event.shown.length : event.players.length}
                             searching={Boolean(q)}
-                            active={active.event.id === event.id}
+                            active={Boolean(active && active.event.id === event.id)}
                             onClick={() => selectEvent(event.id)}
                           />
                         </div>
@@ -420,11 +481,26 @@ export default function CompetitionPlayersPage() {
                             label={event.title}
                             count={q ? event.shown.length : event.players.length}
                             searching={Boolean(q)}
-                            active={active.event.id === event.id}
+                            active={Boolean(active && active.event.id === event.id)}
                             indent={Boolean(groupName)}
                             onClick={() => selectEvent(event.id)}
                           />
                         ))}
+                        {group.teams.map((roster) => {
+                          const members = roster.teams.reduce((n, team) => n + team.members.length, 0);
+                          return (
+                            <SideButton
+                              key={roster.id}
+                              label={roster.name || '团体赛'}
+                              sub={`${roster.teams.length} 队`}
+                              count={roster.teams.length}
+                              searching={Boolean(q)}
+                              active={activeTeam?.roster.id === roster.id}
+                              indent={Boolean(groupName)}
+                              onClick={() => selectEvent(`team:${roster.id}`)}
+                            />
+                          );
+                        })}
                       </div>
                     );
                   })}
@@ -432,19 +508,203 @@ export default function CompetitionPlayersPage() {
               </aside>
             </div>
 
-            <EventPanel group={active.group} event={active.event} query={query.trim()} q={q} />
+            {activeTeam
+              ? <TeamRosterPanel rosters={[activeTeam.roster]} />
+              : active
+                ? <EventPanel group={active.group} event={active.event} query={query.trim()} q={q} />
+                : null}
           </div>
+            </>
+          ) : !hasTeams ? (
+            <div className="rounded-lg border border-blue-100 bg-white p-10 text-center shadow-sm">
+              <h3 className="text-xl font-black text-slate-950">还没有可展示的名单。</h3>
+              <p className="mt-2 text-sm font-semibold text-slate-500">报名通过管理员审核后，会按组别和项目显示在这里。</p>
+            </div>
+          ) : null}
+
         </>
-      ) : (
-        <div className="rounded-lg border border-blue-100 bg-white p-10 text-center shadow-sm">
-          <h3 className="text-xl font-black text-slate-950">暂无已通过审核的参赛选手。</h3>
-          <p className="mt-2 text-sm font-semibold text-slate-500">
-            报名通过管理员审核后，会按组别和项目显示在这里。
-          </p>
-        </div>
       )}
     </PortalFeaturePage>
   );
+}
+
+function teamNameHit(team: TeamRow, q: string) {
+  return team.name.toLowerCase().includes(q) || (team.affiliation ?? '').toLowerCase().includes(q);
+}
+
+// 团体名单：按组别（A组/B组…）分组，每支代表队一张卡片，点开看队员。
+// 搜索命中队伍名/单位时展开全部队员；只命中队员名时只显示命中的人。
+function TeamRosterPanel({ rosters }: { rosters: TeamRoster[] }) {
+  const [query, setQuery] = useState('');
+  const [openIds, setOpenIds] = useState<Set<string>>(() => new Set());
+  const q = query.trim().toLowerCase();
+
+  const sections = useMemo(
+    () => rosters
+      .map((row) => ({
+        row,
+        teams: row.teams
+          .filter((team) => !q || teamNameHit(team, q) || team.members.some((member) => member.name.toLowerCase().includes(q)))
+          .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+      }))
+      .filter((section) => section.teams.length > 0),
+    [rosters, q],
+  );
+
+  const totalTeams = rosters.reduce((n, row) => n + row.teams.length, 0);
+  const totalMembers = rosters.reduce((n, row) => n + row.teams.reduce((m, team) => m + team.members.length, 0), 0);
+  const visibleTeams = sections.reduce((n, section) => n + section.teams.length, 0);
+  const allOpen = totalTeams > 0 && openIds.size >= totalTeams;
+
+  function toggle(teamId: string) {
+    setOpenIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(teamId)) next.delete(teamId);
+      else next.add(teamId);
+      return next;
+    });
+  }
+
+  function toggleAll() {
+    if (allOpen) {
+      setOpenIds(new Set());
+      return;
+    }
+    setOpenIds(new Set(rosters.flatMap((row) => row.teams.map((team) => team.id))));
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+        <label className="relative block w-full sm:max-w-md">
+          <span className="sr-only">搜索代表队或队员</span>
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400"
+            aria-hidden
+          >
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="M20 20l-4-4" />
+          </svg>
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索代表队、单位或队员姓名"
+            className="h-12 w-full rounded-lg border border-blue-100 bg-white pl-10 pr-3 text-base font-semibold text-slate-900 shadow-sm placeholder:font-medium placeholder:text-slate-400 focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-100"
+          />
+        </label>
+        <div className="flex items-center justify-between gap-3 sm:justify-end">
+          <p className="text-sm font-semibold text-slate-500">
+            共 <span className="font-black text-slate-700">{totalTeams}</span> 支代表队、
+            <span className="font-black text-slate-700">{totalMembers}</span> 名队员
+            {q ? <span className="ml-1 text-amber-600">（找到 {visibleTeams} 队）</span> : null}
+          </p>
+          <button
+            type="button"
+            onClick={toggleAll}
+            className="tappable shrink-0 rounded-md border border-blue-100 bg-white px-2.5 py-1.5 text-xs font-black text-blue-700 shadow-sm hover:bg-blue-50"
+          >
+            {allOpen ? '全部收起' : '全部展开'}
+          </button>
+        </div>
+      </div>
+
+      {!sections.length ? (
+        <p className="rounded-lg border border-blue-100 bg-white p-6 text-center text-sm font-semibold text-slate-500 shadow-sm">
+          没有找到「{query.trim()}」对应的代表队或队员。
+        </p>
+      ) : null}
+
+      {sections.map(({ row, teams }) => (
+        <section key={row.id} className="rounded-lg border border-blue-100 bg-white p-3 shadow-sm sm:p-4">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 px-1 pb-2">
+            <h3 className="text-base font-black text-slate-900 sm:text-lg">
+              {row.groupLabel ? <span className="mr-1.5 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-black text-blue-700 align-middle">{row.groupLabel}</span> : null}
+              {row.name}
+            </h3>
+            <span className="text-xs font-semibold text-slate-400">
+              {row.teams.length} 队 · {row.teams.reduce((n, team) => n + team.members.length, 0)} 人
+            </span>
+          </div>
+          <div className="flex flex-col gap-3">
+            {teams.map((team) => {
+                  const members = q && !teamNameHit(team, q)
+                    ? team.members.filter((member) => member.name.toLowerCase().includes(q))
+                    : team.members;
+                  const open = q ? true : openIds.has(team.id);
+                  return (
+                    <div key={team.id} className="overflow-hidden rounded-lg border border-blue-100 bg-white">
+                      <button
+                        type="button"
+                        onClick={() => toggle(team.id)}
+                        aria-expanded={open}
+                        className="tappable flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left transition hover:bg-blue-50/60 sm:px-4"
+                      >
+                        <span className="min-w-0">
+                          <span className="block break-words text-[15px] font-black text-slate-900 sm:text-base">
+                            <Highlight text={team.name} q={q} />
+                          </span>
+                          <span className="mt-0.5 block text-xs font-semibold text-slate-400">
+                            {members.length} 人
+                          </span>
+                        </span>
+                        <span
+                          aria-hidden
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-50 text-base font-black text-blue-700 transition ${open ? 'rotate-45' : ''}`}
+                        >
+                          +
+                        </span>
+                      </button>
+                      {open ? (
+                        <div className="flex flex-wrap gap-1.5 border-t border-blue-50 bg-blue-50/40 px-3 py-2.5 sm:px-4">
+                          {members.length ? members.map((member) => (
+                            <span
+                              key={`${team.id}-${member.name}`}
+                              className="inline-flex items-baseline gap-1 rounded-md bg-white px-2 py-1 text-sm font-semibold text-slate-700 shadow-sm"
+                            >
+                              <Highlight text={member.name} q={q} />
+                              {member.gender ? (
+                                <span className={`text-[10px] font-black ${member.gender === 'FEMALE' ? 'text-pink-500' : 'text-blue-500'}`}>
+                                  {member.gender === 'FEMALE' ? '女' : '男'}
+                                </span>
+                              ) : null}
+                            </span>
+                          )) : (
+                            <span className="text-xs font-semibold text-slate-400">暂无队员</span>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+// 按组别名（A组、B组…；没有组别时归到「未分组」）分组，组内按队伍名排。
+function groupTeams(teams: TeamRow[]) {
+  const map = new Map<string, TeamRow[]>();
+  for (const team of teams) {
+    const key = team.groupName?.trim() ?? '';
+    const list = map.get(key);
+    if (list) list.push(team);
+    else map.set(key, [team]);
+  }
+  return [...map.entries()]
+    .sort((a, b) => {
+      if (!a[0]) return 1;
+      if (!b[0]) return -1;
+      return a[0].localeCompare(b[0], 'zh-CN', { numeric: true });
+    })
+    .map(([name, list]) => ({ name, teams: [...list].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')) }));
 }
 
 function SideButton({
@@ -504,7 +764,7 @@ function EventPanel({ group, event, query, q }: { group: GroupList; event: Event
     <section className="min-w-0 flex-1 overflow-hidden rounded-lg border border-blue-100 bg-white shadow-sm">
       <div className="border-b border-blue-50 bg-blue-50 px-3 py-3 sm:px-5 sm:py-4">
         <div className="flex items-start justify-between gap-2">
-          <h3 className="min-w-0 text-base font-black text-blue-900 sm:text-lg">{event.title}</h3>
+          <h3 className="min-w-0 text-lg font-black text-blue-900 sm:text-xl">{event.title}</h3>
           <span className="shrink-0 rounded-full bg-white px-2.5 py-1 text-xs font-black text-blue-700">
             {q ? `${event.shown.length} / ${countLabel(event)}` : countLabel(event)}
           </span>
@@ -538,8 +798,8 @@ function EventPanel({ group, event, query, q }: { group: GroupList; event: Event
           </ol>
 
           {/* 电脑：表格；双打每队两行，序号跨两行，搭档行浅色底 */}
-          <table className="hidden w-full text-left text-sm md:table">
-            <thead className="text-xs font-black text-slate-500">
+          <table className="hidden w-full text-left text-[15px] md:table lg:text-base">
+            <thead className="text-sm font-black text-slate-500">
               <tr>
                 <th className="w-16 whitespace-nowrap px-4 py-3 text-center">序号</th>
                 <th className="whitespace-nowrap px-4 py-3">姓名</th>
@@ -569,7 +829,7 @@ function EventPanel({ group, event, query, q }: { group: GroupList; event: Event
                             {index}
                           </td>
                         ) : null}
-                        <td className="whitespace-nowrap px-4 py-3.5 font-bold text-slate-900">
+                        <td className="px-4 py-3.5 font-bold text-slate-900">
                           <Highlight text={person.name} q={q} />
                         </td>
                         <td className="whitespace-nowrap px-4 py-3.5 text-slate-600">{person.genderLabel ?? '-'}</td>
@@ -596,16 +856,16 @@ function PersonLines({ person, q }: { person: Person; q: string }) {
   return (
     <div className="min-w-0">
       <p className="flex flex-wrap items-baseline gap-x-1.5">
-        <span className="text-[15px] font-bold text-slate-900">
+        <span className="text-base font-bold text-slate-900">
           <Highlight text={person.name} q={q} />
         </span>
-        {person.genderLabel ? <span className="text-xs font-semibold text-slate-500">{person.genderLabel}</span> : null}
+        {person.genderLabel ? <span className="text-sm font-semibold text-slate-500">{person.genderLabel}</span> : null}
       </p>
-      <p className="mt-0.5 break-words text-xs font-semibold leading-5 text-slate-600">
+      <p className="mt-0.5 break-words text-sm font-semibold leading-5 text-slate-600">
         <Highlight text={person.unit || '-'} q={q} />
       </p>
       {person.phone ? (
-        <p className="text-xs tabular-nums leading-5 text-slate-400">
+        <p className="text-sm tabular-nums leading-5 text-slate-500">
           <Highlight text={person.phone} q={q} />
         </p>
       ) : null}

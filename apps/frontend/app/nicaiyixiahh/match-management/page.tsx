@@ -129,6 +129,11 @@ interface MatchView {
   scoreText: string;
   hasBothSides: boolean;
   isSecondStage: boolean;
+  scoringRule: string;
+  customGamePoint: number | null;
+  customGameCap: number | null;
+  customGamesToWin: number | null;
+  appliedStage: string | null;
 }
 
 interface EventSummary {
@@ -231,6 +236,14 @@ function matchVersus(match: MatchView) {
   return `${sideName(match.side1)} VS ${sideName(match.side2)}`;
 }
 
+function scoringShortLabel(match: MatchView) {
+  const point = match.customGamePoint
+    ?? (match.scoringRule === 'TWENTYONE_BO3' ? 21 : match.scoringRule === 'THIRTYONE_BO3' ? 31 : 15);
+  const gamesToWin = match.customGamesToWin
+    ?? (match.scoringRule === 'FIFTEEN_ONE' ? 1 : 2);
+  return gamesToWin === 1 ? `${point} 分单局` : `${point} 分 ${gamesToWin * 2 - 1} 局 ${gamesToWin} 胜`;
+}
+
 function maxGamesFor(match: MatchView, overview: Overview | null) {
   const fallback = Math.max(match.games.length, 1);
   if (!overview) return Math.max(fallback, 3);
@@ -240,6 +253,7 @@ function maxGamesFor(match: MatchView, overview: Overview | null) {
       ?? (competition?.scoringRule === 'FIFTEEN_ONE' ? 1 : 2);
     return Math.max(gamesToWin * 2 - 1, fallback);
   }
+  if (match.customGamesToWin) return Math.max(match.customGamesToWin * 2 - 1, fallback);
   const event = overview.events.find((item) => item.id === match.eventId);
   const gamesToWin = event?.customGamesToWin ?? (event?.scoringRule === 'FIFTEEN_ONE' ? 1 : 2);
   return Math.max(gamesToWin * 2 - 1, fallback);
@@ -1222,6 +1236,7 @@ function MatchManageDrawer({
 
   const scoreTab = match ? (
     <div>
+      <Text strong style={{ display: 'block', marginBottom: 8, fontSize: 12 }}>本场赛制：{scoringShortLabel(match)}</Text>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <div style={{ display: 'grid', gridTemplateColumns: '64px 1fr 18px 1fr', gap: 8, fontSize: 12, color: '#64748b' }}>
           <span />

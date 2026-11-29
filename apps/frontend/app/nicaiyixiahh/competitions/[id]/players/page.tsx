@@ -319,6 +319,7 @@ function checkBatchIdentities(rows: ParsedBatchRow[], rules: ImportFieldRules, i
 
 export default function AdminCompetitionPlayersPage() {
   const params = useParams<{ id: string }>();
+
   const id = normalizeRouteParam(params?.id);
   const router = useRouter();
   const { data: session } = useSession();
@@ -330,6 +331,16 @@ export default function AdminCompetitionPlayersPage() {
   const [teamCompetitions, setTeamCompetitions] = useState<TeamImportCompetition[]>([]);
   const [competition, setCompetition] = useState<Competition | null>(null);
   const [players, setPlayers] = useState<Player[]>([]);
+  const [teamRosters, setTeamRosters] = useState<Array<{ id: string; name: string; teams: Array<{ id: string; name: string; members: Array<{ name: string; gender: string | null }> }> }>>([]);
+  useEffect(() => {
+    if (!id || !token) return;
+    let alive = true;
+    apiFetch<Array<{ id: string; name: string; teams: Array<{ id: string; name: string; members: Array<{ name: string; gender: string | null }> }> }>>(`/competitions/${id}/team-rosters`, { token })
+      .then((rows) => { if (alive) setTeamRosters(Array.isArray(rows) ? rows : []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [id, token]);
+
   const [eventIdFilter, setEventIdFilter] = useState('all');
   const [entrantTypeFilter, setEntrantTypeFilter] = useState('all');
   const [search, setSearch] = useState('');
@@ -1202,6 +1213,22 @@ export default function AdminCompetitionPlayersPage() {
           locale={{ emptyText: '暂无参赛选手' }}
         />
       </Card>
+      {teamRosters.some((row) => row.teams.length) ? (
+        <Card
+          style={{ marginTop: 16 }}
+          title={<span style={{ fontSize: 14, fontWeight: 700 }}>团体赛队员（只读）</span>}
+          extra={<Typography.Text type="secondary">{teamRosters.reduce((sum, row) => sum + row.teams.length, 0)} 支代表队 · {teamRosters.reduce((sum, row) => sum + row.teams.reduce((n, team) => n + team.members.length, 0), 0)} 人</Typography.Text>}
+        >
+          {teamRosters.map((row) => <div key={row.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {[...row.teams].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')).map((team) => <details key={team.id} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: '8px 12px' }}>
+              <summary style={{ cursor: 'pointer', fontWeight: 700 }}>{team.name}<span style={{ marginLeft: 8, fontSize: 12, color: '#94a3b8' }}>{team.members.length} 人</span></summary>
+              <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {team.members.map((member) => <Tag key={member.name}>{member.name}{member.gender ? ` · ${member.gender === 'FEMALE' ? '女' : '男'}` : ''}</Tag>)}
+              </div>
+            </details>)}
+          </div>)}
+        </Card>
+      ) : null}
       <Modal
         title="从选手库选择参赛选手"
         open={libraryModalOpen}

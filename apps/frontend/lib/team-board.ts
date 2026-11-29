@@ -91,6 +91,7 @@ export async function fetchTeamBoard(tournamentId: string): Promise<TeamBoardCom
 const FORMAT_LABELS: Record<string, string> = {
   GROUP_ROUND_ROBIN: '小组赛',
   GROUP_PLUS_KNOCKOUT: '小组赛 + 淘汰赛',
+  CHASE: '追分赛（小组+淘汰）',
   SINGLE_ELIMINATION: '淘汰赛',
   ROUND_ROBIN: '单组循环',
 };
