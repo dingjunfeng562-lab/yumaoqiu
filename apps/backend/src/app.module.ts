@@ -34,6 +34,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { ResultsResetModule } from './common/results-reset.module';
 import { CheckInModule } from './check-in/check-in.module';
+import { WeeklyReportModule } from './weekly-report/weekly-report.module';
 
 @Module({
   imports: [
@@ -68,6 +69,7 @@ import { CheckInModule } from './check-in/check-in.module';
     PaymentsModule,
     MaintenanceModule,
     StatisticsModule,
+    WeeklyReportModule,
   ],
   controllers: [AppController],
   providers: [AppService, { provide: APP_INTERCEPTOR, useClass: IdentityResponseInterceptor }],

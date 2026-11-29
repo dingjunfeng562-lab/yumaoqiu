@@ -43,6 +43,22 @@ export class UploadsController {
     return new StreamableFile(createReadStream(path), { type: this.contentType(path) });
   }
 
+  // 运营周报：仅签发短期签名链接可读（超级管理员页面用），不对外公开。
+  @Get('weekly/:filename')
+  @Header('Cache-Control', 'private, no-store')
+  getWeeklyReport(
+    @Param('filename') filename: string,
+    @Query('expires') expires?: string,
+    @Query('signature') signature?: string,
+  ) {
+    const safeName = normalize(filename).replace(/^(\.\.[/\\])+/, '').replace(/[/\\]/g, '');
+    if (!/^\d{4}-\d{2}-\d{2}\.png$/.test(safeName)) throw new NotFoundException('文件不存在');
+    if (!validPhotoPreviewSignature(`weekly/${safeName}`, expires, signature)) throw new NotFoundException('文件不存在');
+    const path = join(process.cwd(), 'uploads', 'weekly', safeName);
+    if (!existsSync(path)) throw new NotFoundException('文件不存在');
+    return new StreamableFile(createReadStream(path), { type: 'image/png' });
+  }
+
   @Get('photos/:tournamentId/:variant/:filename')
   @Header('Cache-Control', 'private, no-store')
   getPhoto(
