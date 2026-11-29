@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { Button, Card, Dropdown, Input, Modal, Space, Table, Tag, Typography, message } from 'antd';
@@ -15,6 +15,7 @@ import {
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SearchOutlined,
   TeamOutlined,
   TrophyOutlined,
   UndoOutlined,
@@ -23,6 +24,7 @@ import {
 import { apiFetch } from '@/lib/api';
 import { useCurrentAccess } from '@/lib/use-current-role';
 import { CompetitionRankingsModal } from '@/components/admin/CompetitionRankingsModal';
+import { CompetitionOrderModal } from '@/components/admin/CompetitionOrderModal';
 
 const PUBLISHER_ROLE_LABELS: Record<string, string> = {
   ROOT: '超级管理员',
@@ -102,7 +104,19 @@ export default function AdminCompetitionsPage() {
   const [competitions, setCompetitions] = useState<Competition[]>([]);
   const [loading, setLoading] = useState(false);
   const [rankingCompetition, setRankingCompetition] = useState<Competition>();
+  const [orderOpen, setOrderOpen] = useState(false);
   const [screenAccess, setScreenAccess] = useState<{ id: string; title: string; url: string }>();
+
+  const [keyword, setKeyword] = useState('');
+  const filteredCompetitions = useMemo(() => {
+    const k = keyword.trim().toLowerCase();
+    if (!k) return competitions;
+    return competitions.filter((item) =>
+      [item.title, item.location, item.statusLabel, item.registrationStatus, item.publisher?.username, item.publisher?.email]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(k)),
+    );
+  }, [competitions, keyword]);
 
   const loadCompetitions = useCallback(async () => {
     if (!token) return;
@@ -204,10 +218,8 @@ export default function AdminCompetitionsPage() {
       }
     }
     // 图片、水印和图片二维码已移到「活动图片」统一管理，这里不再提供入口。
-    if (canOperate) {
+    if (role === 'ADMIN' || role === 'ROOT') {
       items.push({ key: 'rankings', icon: <TrophyOutlined />, label: '设置排名' });
-    }
-    if (access.can('PHOTOS')) {
       items.push({ key: 'screen', icon: <DesktopOutlined />, label: '赛事大屏' });
     }
     if (role === 'ROOT') {
@@ -417,18 +429,33 @@ export default function AdminCompetitionsPage() {
           <Button icon={<EyeOutlined />} onClick={() => router.push('/competitions')}>
             查看前台赛事
           </Button>
+          {access.ready && role === 'ROOT' && <Button onClick={() => setOrderOpen(true)}>前台排序</Button>}
         </Space>
       </div>
       <Card
         style={{ marginTop: 16 }}
         title={<span style={{ fontSize: 14, fontWeight: 700 }}>赛事列表</span>}
-        extra={<Typography.Text type="secondary">共 {competitions.length} 项</Typography.Text>}
+        extra={
+          <Space size={12} wrap>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索比赛名称 / 场地 / 发布人"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+              style={{ width: 240 }}
+            />
+            <Typography.Text type="secondary">
+              {keyword.trim() ? `匹配 ${filteredCompetitions.length} / ${competitions.length} 项` : `共 ${competitions.length} 项`}
+            </Typography.Text>
+          </Space>
+        }
         styles={{ body: { padding: 0 } }}
       >
         <Table
           rowKey="id"
           columns={columns}
-          dataSource={competitions}
+          dataSource={filteredCompetitions}
           loading={loading}
           pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
           scroll={{ x: 1250 }}
@@ -437,6 +464,7 @@ export default function AdminCompetitionsPage() {
           locale={{ emptyText: '暂无赛事' }}
         />
       </Card>
+      {orderOpen && role === 'ROOT' && token && <CompetitionOrderModal token={token} onClose={() => setOrderOpen(false)} />}
       {rankingCompetition && token && <CompetitionRankingsModal
         key={rankingCompetition.id} competition={rankingCompetition} token={token}
         onClose={() => setRankingCompetition(undefined)} />}

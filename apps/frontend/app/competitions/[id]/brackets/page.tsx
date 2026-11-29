@@ -3,6 +3,7 @@ import { notFound } from 'next/navigation';
 import { PortalFeaturePage } from '@/components/home/PortalFeaturePage';
 import { LiveBracketsSection } from '@/components/bracket/LiveBracketsSection';
 import { TeamCompetitionBoard } from '@/components/bracket/TeamCompetitionBoard';
+import { SchoolUnitRanking } from '@/components/bracket/SchoolUnitRanking';
 import { getBracketList } from '@/app/bracket/data';
 import { fetchTeamBoard, type TeamBoardCompetition } from '@/lib/team-board';
 
@@ -72,6 +73,8 @@ export default async function CompetitionBracketsPage({ params }: { params: Prom
             </Link>
           </div>
         </div>
+
+        <SchoolUnitRanking tournamentId={competition.id} brackets={brackets} />
 
         {/* 只有团体赛时不显示单项的「未发布对阵表」提示。 */}
         {brackets.length || !teamBoard.length ? (

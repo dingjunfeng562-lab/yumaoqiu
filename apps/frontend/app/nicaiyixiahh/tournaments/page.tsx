@@ -41,6 +41,7 @@ import {
   PlusOutlined,
   QrcodeOutlined,
   ReloadOutlined,
+  SearchOutlined,
   UndoOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
@@ -1122,6 +1123,17 @@ export default function TournamentsPage() {
     },
   ];
 
+  const [keyword, setKeyword] = useState('');
+  const filteredTournaments = useMemo(() => {
+    const k = keyword.trim().toLowerCase();
+    if (!k) return tournaments;
+    return tournaments.filter((t) =>
+      [t.name, t.organizer, t.subtitle, t.location, t.projectText]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(k)),
+    );
+  }, [tournaments, keyword]);
+
   const pendingCount = tournaments.filter((t) => t.approvalStatus === 'PENDING' && !t.isArchived).length;
 
   return (
@@ -1170,13 +1182,27 @@ export default function TournamentsPage() {
       <Card
         style={{ marginTop: 4 }}
         title={<span style={{ fontSize: 14, fontWeight: 700 }}>赛事列表</span>}
-        extra={<Typography.Text type="secondary">共 {tournaments.length} 个赛事</Typography.Text>}
+        extra={
+          <Space size={12} wrap>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索赛事名称 / 主办 / 场地"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+              style={{ width: 240 }}
+            />
+            <Typography.Text type="secondary">
+              {keyword.trim() ? `匹配 ${filteredTournaments.length} / ${tournaments.length} 个赛事` : `共 ${tournaments.length} 个赛事`}
+            </Typography.Text>
+          </Space>
+        }
         styles={{ body: { padding: 0 } }}
       >
         <Table
           rowKey="id"
           columns={columns}
-          dataSource={tournaments}
+          dataSource={filteredTournaments}
           loading={loading}
           pagination={false}
           scroll={{ x: 1155 }}
