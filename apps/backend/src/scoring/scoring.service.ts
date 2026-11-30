@@ -3770,6 +3770,20 @@ export class ScoringService {
       );
     }
 
+    // 八签单淘汰：四分之一决赛的负方并入下半区 5-8 名半决赛（预排时已生成空场次）。
+    if (match.round === 'QF' && loserId) {
+      const playoff = await tx.match.findFirst({
+        where: { eventId: match.eventId, roundNo: 90, matchNo: Math.ceil(match.matchNo / 2) },
+      });
+      if (playoff) {
+        const playoffSide = match.matchNo % 2 === 1 ? 'side1Id' : 'side2Id';
+        await tx.match.update({
+          where: { id: playoff.id },
+          data: { [playoffSide]: loserId } as Prisma.MatchUpdateInput,
+        });
+      }
+    }
+
     if (nextMatch?.round === 'F' && loserId) {
       const bronzeMatch = await tx.match.findFirst({
         where: {

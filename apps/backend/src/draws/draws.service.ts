@@ -3422,13 +3422,14 @@ export class DrawsService {
     if (quarters.length !== 4) {
       throw new BadRequestException(`八签位才有下半区，该项目四分之一决赛只有 ${quarters.length} 场`);
     }
-    const unfinished = quarters.filter(
-      (match) => match.status !== MatchStatus.COMPLETED || (match.winnerSide !== 1 && match.winnerSide !== 2),
-    );
-    if (unfinished.length) throw new BadRequestException('四分之一决赛还没打完，打完才能排 5-8 名');
-
-    const losers = quarters.map((match) => (match.winnerSide === 1 ? match.side2Id : match.side1Id));
-    if (losers.some((id) => !id)) throw new BadRequestException('四分之一决赛缺少负方，无法生成下半区');
+    // 允许赛前预排：四分之一决赛还没打完时先生成空场次（可排程、可打印秩序册），
+    // 每场 QF 出结果后由成绩录入把负方自动填进来。
+    const losers = quarters.map((match) => {
+      if (match.status !== MatchStatus.COMPLETED) return null;
+      if (match.winnerSide === 1) return match.side2Id;
+      if (match.winnerSide === 2) return match.side1Id;
+      return null;
+    });
 
     const minutes = event.defaultMatchMinutes ?? event.tournament?.defaultMatchMinutes ?? 45;
     await this.prisma.$transaction(async (tx) => {
