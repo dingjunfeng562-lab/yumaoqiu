@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { SecondStageBracket, type SecondStageData } from './SecondStageBracket';
 import { finalStage, orderFinalPair, roundTitle } from '@/lib/match-display';
 import { compactGroupRankLabel } from '@/lib/second-stage-ranking';
@@ -325,7 +325,7 @@ function useBracketZoomGestures(
 // Main
 // ─────────────────────────────────────────────────────────────────────
 
-export function KnockoutBracket({
+function KnockoutBracketView({
   data,
   allowAdminSwap = false,
   defaultOpen = true,
@@ -2184,3 +2184,5 @@ function ModalFact({
     </div>
   );
 }
+
+export const KnockoutBracket = memo(KnockoutBracketView);

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useLiveBrackets } from '@/lib/use-live-brackets';
 import { KnockoutBracket, type KnockoutBracketData } from './KnockoutBracket';
 
@@ -16,7 +16,7 @@ export function LiveBracketsSection({
   initialBrackets: KnockoutBracketData[];
 }) {
   const { brackets: allBrackets } = useLiveBrackets(initialBrackets, { tournamentId });
-  const brackets = allBrackets.filter((bracket) => bracket.tournamentId === tournamentId);
+  const brackets = useMemo(() => allBrackets.filter((bracket) => bracket.tournamentId === tournamentId), [allBrackets, tournamentId]);
 
   // 报名组别名（小学生甲组、初中组…）：对阵接口只给项目名，这里从赛事详情里取 eventOptions 的组别。
   const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
@@ -38,7 +38,8 @@ export function LiveBracketsSection({
     return () => { alive = false; };
   }, [API, tournamentId]);
 
-  const keyword = query.trim().toLowerCase();
+  const deferredQuery = useDeferredValue(query);
+  const keyword = deferredQuery.trim().toLowerCase();
 
   // 搜索：匹配组别名、项目名、参赛者姓名（含双打搭档）。命中的项目自动展开。
   const visible = useMemo(() => {
