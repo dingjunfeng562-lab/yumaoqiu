@@ -310,6 +310,18 @@ export class DrawsController {
   }
 
   @Roles(Role.ADMIN, Role.ROOT, Role.REFEREE)
+  @Get('events/:eventId/lower-playoff')
+  getLowerPlayoff(@Param('eventId') eventId: string) {
+    return this.drawsService.getLowerPlayoff(eventId);
+  }
+
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Post('events/:eventId/lower-playoff')
+  createLowerPlayoff(@Param('eventId') eventId: string) {
+    return this.drawsService.createLowerPlayoff(eventId);
+  }
+
+  @Roles(Role.ADMIN, Role.ROOT, Role.REFEREE)
   @Get('events/:eventId/second-stage')
   getSecondStage(@Param('eventId') eventId: string) {
     return this.drawsService.getSecondStage(eventId);

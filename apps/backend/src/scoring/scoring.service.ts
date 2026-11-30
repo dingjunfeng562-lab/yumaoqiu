@@ -1831,6 +1831,7 @@ export class ScoringService {
         },
       });
       const secondStageSynced = await this.syncSecondStageFormalMatchResult(tx, match, winner);
+      await this.advanceLowerPlayoff(tx, match, winner);
       if (!secondStageSynced) {
         await this.advanceSingleEliminationWinner(tx, match, winner);
         await this.fillPlayoffMatchesIfReady(tx, match.eventId);
@@ -1880,6 +1881,7 @@ export class ScoringService {
         },
       });
       const secondStageSynced = await this.syncSecondStageFormalMatchResult(tx, match, winner);
+      await this.advanceLowerPlayoff(tx, match, winner);
       if (!secondStageSynced) {
         await this.advanceSingleEliminationWinner(tx, match, winner);
         await this.fillPlayoffMatchesIfReady(tx, match.eventId);
@@ -4453,4 +4455,43 @@ export class ScoringService {
       affiliation,
     };
   }
+
+  /**
+   * 下半区名次赛推进：5-8 名半决赛的胜者进 5-6 名决赛、负者进 7-8 名决赛；
+   * 两场名次决赛结束后写最终名次（5/6、7/8）到报名记录。
+   */
+  private async advanceLowerPlayoff(
+    tx: Prisma.TransactionClient,
+    match: {
+      eventId: string | null;
+      roundNo: number;
+      matchNo: number;
+      side1Id: string | null;
+      side2Id: string | null;
+    },
+    winnerSide: 1 | 2,
+  ) {
+    if (!match.eventId) return;
+    if (match.roundNo !== 90 && match.roundNo !== 91) return;
+    const winnerId = winnerSide === 1 ? match.side1Id : match.side2Id;
+    const loserId = winnerSide === 1 ? match.side2Id : match.side1Id;
+
+    if (match.roundNo === 90) {
+      const side = match.matchNo === 2 ? 'side2Id' : 'side1Id';
+      const fifthMatch = await tx.match.findFirst({ where: { eventId: match.eventId, roundNo: 91, matchNo: 1 } });
+      const seventhMatch = await tx.match.findFirst({ where: { eventId: match.eventId, roundNo: 91, matchNo: 2 } });
+      if (fifthMatch && winnerId) {
+        await tx.match.update({ where: { id: fifthMatch.id }, data: { [side]: winnerId } as Prisma.MatchUpdateInput });
+      }
+      if (seventhMatch && loserId) {
+        await tx.match.update({ where: { id: seventhMatch.id }, data: { [side]: loserId } as Prisma.MatchUpdateInput });
+      }
+      return;
+    }
+
+    const ranks = match.matchNo === 2 ? { win: 7, lose: 8 } : { win: 5, lose: 6 };
+    if (winnerId) await tx.registration.update({ where: { id: winnerId }, data: { finalRank: ranks.win } });
+    if (loserId) await tx.registration.update({ where: { id: loserId }, data: { finalRank: ranks.lose } });
+  }
+
 }

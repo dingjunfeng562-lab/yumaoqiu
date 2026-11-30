@@ -3359,4 +3359,89 @@ export class DrawsService {
       groupRankCode: slot.groupRankCode,
     };
   }
+  // ─────────────────────────────────────────────────────────────
+  // 下半区名次赛（单淘汰项目的 5-8 名）
+  //
+  // 八人单淘汰打完四分之一决赛时，胜者继续打半决赛，四名负者原本没有比赛，
+  // 5-8 名只能并列。这里给这四名负者补一组排位赛：
+  //   轮次 90：5-8 名半决赛 2 场（QF1负 vs QF2负、QF3负 vs QF4负）
+  //   轮次 91：5-6 名决赛、7-8 名决赛（由半决赛的胜者/负者填充）
+  // 轮次用 P 前缀，避免被淘汰赛轮次逻辑和对阵图主表吞掉。
+  // ─────────────────────────────────────────────────────────────
+  static readonly LOWER_PLAYOFF_ROUND_NO = 90;
+  static readonly LOWER_PLAYOFF_FINAL_ROUND_NO = 91;
+
+  async getLowerPlayoff(eventId: string) {
+    const matches = await this.prisma.match.findMany({
+      where: { eventId, roundNo: { in: [90, 91] } },
+      orderBy: [{ roundNo: 'asc' }, { matchNo: 'asc' }],
+    });
+    const ids = [...new Set(matches.flatMap((match) => [match.side1Id, match.side2Id]).filter(Boolean))] as string[];
+    const names = ids.length
+      ? await this.prisma.registration.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })
+      : [];
+    const nameById = new Map(names.map((row) => [row.id, row.name ?? row.id]));
+    const side = (id: string | null) => (id ? { id, name: nameById.get(id) ?? id } : null);
+    return {
+      generated: matches.length > 0,
+      rounds: matches.map((match) => ({
+        id: match.id,
+        roundNo: match.roundNo,
+        round: match.round,
+        matchNo: match.matchNo,
+        status: match.status,
+        side1: side(match.side1Id),
+        side2: side(match.side2Id),
+        winnerSide: match.winnerSide,
+      })),
+    };
+  }
+
+  async createLowerPlayoff(eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        format: true,
+        defaultMatchMinutes: true,
+        tournament: { select: { defaultMatchMinutes: true } },
+      },
+    });
+    if (!event) throw new NotFoundException('单项不存在');
+    if (event.format !== Format.SINGLE_ELIMINATION) {
+      throw new BadRequestException('下半区名次赛只用于单淘汰项目；小组赛制请用 A–H 名次赛');
+    }
+
+    const existing = await this.prisma.match.findFirst({ where: { eventId, roundNo: 90 } });
+    if (existing) throw new ConflictException('该项目的下半区名次赛已经生成过了');
+
+    const quarters = await this.prisma.match.findMany({
+      where: { eventId, round: 'QF' },
+      orderBy: { matchNo: 'asc' },
+    });
+    if (quarters.length !== 4) {
+      throw new BadRequestException(`八签位才有下半区，该项目四分之一决赛只有 ${quarters.length} 场`);
+    }
+    const unfinished = quarters.filter(
+      (match) => match.status !== MatchStatus.COMPLETED || (match.winnerSide !== 1 && match.winnerSide !== 2),
+    );
+    if (unfinished.length) throw new BadRequestException('四分之一决赛还没打完，打完才能排 5-8 名');
+
+    const losers = quarters.map((match) => (match.winnerSide === 1 ? match.side2Id : match.side1Id));
+    if (losers.some((id) => !id)) throw new BadRequestException('四分之一决赛缺少负方，无法生成下半区');
+
+    const minutes = event.defaultMatchMinutes ?? event.tournament?.defaultMatchMinutes ?? 45;
+    await this.prisma.$transaction(async (tx) => {
+      await tx.match.createMany({
+        data: [
+          { eventId, round: 'P5-8名半决赛', roundNo: 90, matchNo: 1, side1Id: losers[0], side2Id: losers[1], status: MatchStatus.PENDING, durationMinutes: minutes },
+          { eventId, round: 'P5-8名半决赛', roundNo: 90, matchNo: 2, side1Id: losers[2], side2Id: losers[3], status: MatchStatus.PENDING, durationMinutes: minutes },
+          { eventId, round: 'P5-6名决赛', roundNo: 91, matchNo: 1, status: MatchStatus.PENDING, durationMinutes: minutes },
+          { eventId, round: 'P7-8名决赛', roundNo: 91, matchNo: 2, status: MatchStatus.PENDING, durationMinutes: minutes },
+        ],
+      });
+    });
+    return this.getLowerPlayoff(eventId);
+  }
+
 }
