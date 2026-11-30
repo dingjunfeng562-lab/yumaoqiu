@@ -296,7 +296,7 @@ export function SchoolUnitRanking({
                     {rank}
                   </span>
                   <span className="min-w-0">
-                    <span className="block truncate text-sm font-black text-slate-900">{row.unit}</span>
+                    <span className="block break-words text-sm font-black leading-snug text-slate-900">{row.unit}</span>
                     <span className="mt-0.5 block text-[11px] font-semibold text-slate-500 sm:hidden">{medal}</span>
                   </span>
                   <span className="hidden text-[11px] font-semibold text-slate-500 sm:block">{medal}</span>
