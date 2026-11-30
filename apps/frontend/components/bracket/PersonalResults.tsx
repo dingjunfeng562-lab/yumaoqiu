@@ -79,15 +79,18 @@ type EventBlock = { id: string; title: string; stage: string; rows: PersonRow[] 
 export function PersonalResults({
   tournamentId,
   brackets,
+  stageLabels: presetStageLabels,
 }: {
   tournamentId: string;
   brackets: KnockoutBracketData[];
+  stageLabels?: Record<string, string>;
 }) {
   const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
-  const [stageLabels, setStageLabels] = useState<Record<string, string>>({});
+  const [stageLabels, setStageLabels] = useState<Record<string, string>>(presetStageLabels ?? {});
   const [openEvent, setOpenEvent] = useState<string>('');
 
   useEffect(() => {
+    if (presetStageLabels && Object.keys(presetStageLabels).length) return;
     let alive = true;
     fetch(`${API}/competitions/${encodeURIComponent(tournamentId)}`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))

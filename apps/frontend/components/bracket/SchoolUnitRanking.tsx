@@ -107,18 +107,21 @@ function pointsFor(place: number): number {
 export function SchoolUnitRanking({
   tournamentId,
   brackets,
+  stageLabels: presetStageLabels,
 }: {
   tournamentId: string;
   brackets: KnockoutBracketData[];
+  stageLabels?: Record<string, string>;
 }) {
   const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
-  const [stageLabels, setStageLabels] = useState<Record<string, string>>({});
+  const [stageLabels, setStageLabels] = useState<Record<string, string>>(presetStageLabels ?? {});
   const [stage, setStage] = useState<string>('');
   const [openUnit, setOpenUnit] = useState<string>('');
   const [collapsed, setCollapsed] = useState(false);
 
   // 对阵接口只给项目名，学段（小学组/初中组/高中组）从赛事详情的 eventOptions 里取。
   useEffect(() => {
+    if (presetStageLabels && Object.keys(presetStageLabels).length) return;
     let alive = true;
     fetch(`${API}/competitions/${encodeURIComponent(tournamentId)}`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))

@@ -6,9 +6,10 @@ type BracketsResponse = {
   brackets?: KnockoutBracketData[];
 };
 
-export async function getBracketList(): Promise<KnockoutBracketData[]> {
+export async function getBracketList(tournamentId?: string): Promise<KnockoutBracketData[]> {
   try {
-    const res = await fetch(`${API_BASE}/public/brackets`, { cache: 'no-store' });
+    const query = tournamentId ? `?tournamentId=${encodeURIComponent(tournamentId)}` : '';
+    const res = await fetch(`${API_BASE}/public/brackets${query}`, { cache: 'no-store' });
     if (!res.ok) return [];
     const data = (await res.json()) as BracketsResponse;
     return data.brackets ?? [];

@@ -16,6 +16,7 @@ type CompetitionBrief = {
   id: string;
   title: string;
   subtitle?: string | null;
+  eventOptions?: Array<{ id?: string; groupLabel?: string | null; label?: string | null }>;
 };
 
 async function getCompetition(id: string): Promise<CompetitionBrief | null> {
@@ -32,12 +33,21 @@ export default async function CompetitionBracketsPage({ params }: { params: Prom
   const { id } = await params;
   const [competition, allBrackets, teamBoard] = await Promise.all([
     getCompetition(id),
-    getBracketList(),
+    getBracketList(id),
     fetchTeamBoard(id).catch((): TeamBoardCompetition[] => []),
   ]);
   if (!competition) notFound();
 
   const brackets = allBrackets.filter((bracket) => bracket.tournamentId === competition.id);
+  // 学段（小学组/初中组/高中组）一次算好传给两个排行组件，省掉各自再请求一次赛事详情。
+  const stageLabels: Record<string, string> = {};
+  for (const option of competition.eventOptions ?? []) {
+    if (!option?.id) continue;
+    const text = String(option.groupLabel ?? option.label ?? '');
+    const hit = text.match(/(小学组|初中组|高中组)/);
+    const loose = hit ? null : text.match(/(小学|初中|高中)/);
+    stageLabels[option.id] = hit ? hit[1] : loose ? `${loose[1]}组` : '其他组';
+  }
   const publishedCount = brackets.length + teamBoard.length;
 
   return (
@@ -76,8 +86,8 @@ export default async function CompetitionBracketsPage({ params }: { params: Prom
         </div>
 
         <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-          <SchoolUnitRanking tournamentId={competition.id} brackets={brackets} />
-          <PersonalResults tournamentId={competition.id} brackets={brackets} />
+          <SchoolUnitRanking tournamentId={competition.id} brackets={brackets} stageLabels={stageLabels} />
+          <PersonalResults tournamentId={competition.id} brackets={brackets} stageLabels={stageLabels} />
         </div>
 
         {/* 只有团体赛时不显示单项的「未发布对阵表」提示。 */}
