@@ -576,6 +576,16 @@ export class CompetitionsService {
     // 待审核（PENDING）时也允许追加项目：选手一次没报满，审核前补报另一个项目是常态，
     // 新项目并入同一条报名、一起进审核，避免「等审核通过才能兼项」把学生挡在门外。
     if (existing && (existing.entrantType !== entrantType || (group && existing.groupId && existing.groupId !== group.id))) {
+      // 同一人只能走一个报名通道：先说他上次在哪个组报的，再告诉他怎么兼项，
+      // 不要只说「不能重复报名学生组」——两个组都叫学生组时这句话等于没说。
+      const existingGroupName = existing.groupId
+        ? (await this.prisma.tournamentGroup.findUnique({ where: { id: existing.groupId }, select: { name: true } }))?.name ?? null
+        : null;
+      if (group && existingGroupName && existingGroupName !== group.name) {
+        throw new ConflictException(
+          `你已在「${existingGroupName}」报过名，本赛事同一人只能报一个组别；如需再报项目，请回到「${existingGroupName}」的报名页勾选`,
+        );
+      }
       throw new ConflictException(
         `你已报名${entrantTypeLabel(existing.entrantType)}，不能重复报名${entrantTypeLabel(entrantType)}`,
       );

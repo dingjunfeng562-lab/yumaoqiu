@@ -1039,6 +1039,24 @@ export default function DrawsPage() {
     }
   }
 
+  // 单淘汰项目：四分之一决赛打完后，给四名负者补 5-8 名名次赛。
+  async function handleLowerPlayoff() {
+    if (!token || !selectedEventId) return;
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ generated: boolean }>(`/events/${selectedEventId}/lower-playoff`, {
+        method: "POST",
+        token,
+      });
+      message.success(res.generated ? "下半区名次赛已生成，可在排程和对阵里看到" : "该项目已有下半区名次赛");
+      await refreshDraw();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "生成下半区名次赛失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleClearAllDraws() {
     if (!token || !selectedTournamentId) return;
     setLoading(true);
@@ -1337,6 +1355,11 @@ export default function DrawsPage() {
               抽签
             </Button>
           )}
+          {bracket?.currentDraw && selectedEvent?.format === "SINGLE_ELIMINATION" ? (
+            <Button icon={<BranchesOutlined />} onClick={() => void handleLowerPlayoff()}>
+              生成 5-8 名赛
+            </Button>
+          ) : null}
         </Space>
       </div>
 
