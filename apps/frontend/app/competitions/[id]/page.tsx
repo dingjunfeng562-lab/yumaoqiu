@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { notFound } from 'next/navigation';
 import { PortalFeaturePage } from '@/components/home/PortalFeaturePage';
 import { CompetitionFeatureGrid } from '@/components/competitions/CompetitionFeatureGrid';
@@ -96,10 +97,21 @@ export default async function CompetitionDetailPage({ params }: { params: Promis
       eyebrow="Competition Detail"
       title={competition.title}
       description={competition.subtitle ?? '查看赛事简介、项目设置与报名须知,准备好就立即报名。'}
+      mobileCompact
       actions={<TournamentSwitcher currentId={competition.id} />}
       back={{ href: '/competitions', label: '赛事列表' }}
     >
       <ViewCounter competitionId={competition.id} />
+      <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-blue-100 bg-white px-3 py-2 shadow-sm sm:hidden">
+        <Link href="/competitions" className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm font-bold text-slate-700">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden>
+            <path d="m12.5 4.5-5.5 5.5 5.5 5.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          赛事列表
+        </Link>
+        <TournamentSwitcher currentId={competition.id} />
+      </div>
+
       <div className="grid gap-4 sm:gap-6 lg:grid-cols-[1.55fr_1fr]">
         {/* Left column: cover + feature grid（赛事简介、报名须知在 /intro 页） */}
         <div className="space-y-4 sm:space-y-6">
@@ -119,7 +131,7 @@ export default async function CompetitionDetailPage({ params }: { params: Promis
                   </span>
                 ) : null}
               </div>
-              <div className="absolute bottom-4 left-4 right-4 sm:bottom-5 sm:left-5 sm:right-5">
+              <div className="absolute bottom-4 left-4 right-4 hidden sm:block sm:bottom-5 sm:left-5 sm:right-5">
                 <h2 className="text-lg font-black leading-tight text-white sm:text-2xl md:text-3xl">
                   {competition.title}
                 </h2>

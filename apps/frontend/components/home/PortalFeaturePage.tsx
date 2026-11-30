@@ -10,6 +10,8 @@ type PortalFeaturePageProps = {
   title: string;
   description?: string;
   hideHero?: boolean;
+  /** Keep the hero on tablet/desktop but omit it on phones. */
+  mobileCompact?: boolean;
   /** 标题区右上角的按钮（如「切换赛事」），可选。 */
   actions?: ReactNode;
   /**
@@ -26,6 +28,7 @@ export function PortalFeaturePage({
   title,
   description,
   hideHero = false,
+  mobileCompact = false,
   actions,
   back,
   children,
@@ -37,7 +40,7 @@ export function PortalFeaturePage({
     <main className="min-h-screen bg-[#f5f8ff] text-slate-950">
       <Header activeHref={activeHref} />
       {hideHero ? <h1 className="sr-only">{title}</h1> : (
-        <section className="relative overflow-hidden bg-[#04163f] px-4 py-7 text-white sm:px-6 sm:py-12 lg:px-8 lg:py-14">
+        <section className={`relative overflow-hidden bg-[#04163f] px-4 py-7 text-white sm:px-6 sm:py-12 lg:px-8 lg:py-14 ${mobileCompact ? 'hidden sm:block' : ''}`}>
           <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(135deg,rgba(2,11,39,0.98),rgba(4,50,123,0.88)_48%,rgba(2,12,42,0.98))]" />
           <Image
             src="/generated/shuttlecock-glow.svg"
