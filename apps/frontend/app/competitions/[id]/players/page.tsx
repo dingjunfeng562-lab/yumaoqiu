@@ -5,8 +5,6 @@ import { useParams } from 'next/navigation';
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { PortalFeaturePage } from '@/components/home/PortalFeaturePage';
-import { SchoolUnitRanking } from '@/components/bracket/SchoolUnitRanking';
-import { PersonalResults } from '@/components/bracket/PersonalResults';
 import type { KnockoutBracketData } from '@/components/bracket/KnockoutBracket';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
@@ -345,22 +343,6 @@ export default function CompetitionPlayersPage() {
   // 团体赛名单：有队伍数据时，选手名单页里就能切过去看，不用另开页面。
   const hasTeams = teamRosters.some((row) => (row.teams?.length ?? 0) > 0);
 
-  // 单位排行：用对阵接口的成绩算，参赛列表页顶部也放一份。
-  const [rankBrackets, setRankBrackets] = useState<KnockoutBracketData[]>([]);
-  useEffect(() => {
-    let alive = true;
-    fetch(`${API_BASE}/public/brackets`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload) => {
-        if (!alive || !payload?.brackets) return;
-        setRankBrackets((payload.brackets as KnockoutBracketData[]).filter((item) => item.tournamentId === id));
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [id]);
-
   return (
     <PortalFeaturePage activeHref="/competitions" title="参赛选手列表" hideHero>
       <div className="mb-4 flex flex-col gap-4 sm:mb-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
@@ -370,11 +352,6 @@ export default function CompetitionPlayersPage() {
             {competition?.location || '地点待公布'}
           </p>
         </div>
-        <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-          <SchoolUnitRanking tournamentId={id} brackets={rankBrackets} />
-          <PersonalResults tournamentId={id} brackets={rankBrackets} />
-        </div>
-
         {registrationOpen ? (
           <div className="flex gap-3">
             <Link

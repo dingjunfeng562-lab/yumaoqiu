@@ -2,6 +2,8 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { PortalFeaturePage } from '@/components/home/PortalFeaturePage';
 import { LiveBracketsSection } from '@/components/bracket/LiveBracketsSection';
+import { SchoolUnitRanking } from '@/components/bracket/SchoolUnitRanking';
+import { PersonalResults } from '@/components/bracket/PersonalResults';
 import { TeamCompetitionBoard } from '@/components/bracket/TeamCompetitionBoard';
 import { getBracketList } from '@/app/bracket/data';
 import { fetchTeamBoard, type TeamBoardCompetition } from '@/lib/team-board';
@@ -71,6 +73,11 @@ export default async function CompetitionBracketsPage({ params }: { params: Prom
               直播大屏
             </Link>
           </div>
+        </div>
+
+        <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
+          <SchoolUnitRanking tournamentId={competition.id} brackets={brackets} />
+          <PersonalResults tournamentId={competition.id} brackets={brackets} />
         </div>
 
         {/* 只有团体赛时不显示单项的「未发布对阵表」提示。 */}
