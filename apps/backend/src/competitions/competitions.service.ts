@@ -571,11 +571,10 @@ export class CompetitionsService {
     // 追加到游客报名时只新增项目，本人信息沿用第一次报名：不能凭姓名和手机号改掉别人的资料，
     // 也不绕过「报名信息修改截止时间」。
     const guestAppendTarget =
-      existing && !existing.userId && existing.status === RegistrationStatus.APPROVED ? existing : null;
+      existing && !existing.userId && existing.status !== RegistrationStatus.REMOVED && existing.status !== RegistrationStatus.REJECTED ? existing : null;
 
-    if (existing?.status === RegistrationStatus.PENDING) {
-      throw new ConflictException('你已提交报名，正在等待审核；审核通过后可再次提交，追加新的项目');
-    }
+    // 待审核（PENDING）时也允许追加项目：选手一次没报满，审核前补报另一个项目是常态，
+    // 新项目并入同一条报名、一起进审核，避免「等审核通过才能兼项」把学生挡在门外。
     if (existing && (existing.entrantType !== entrantType || (group && existing.groupId && existing.groupId !== group.id))) {
       throw new ConflictException(
         `你已报名${entrantTypeLabel(existing.entrantType)}，不能重复报名${entrantTypeLabel(entrantType)}`,
@@ -588,7 +587,7 @@ export class CompetitionsService {
       contact,
     }, existing?.id);
 
-    const existingApprovedItems = existing?.status === RegistrationStatus.APPROVED ? existing.eventItems : [];
+    const existingApprovedItems = existing && existing.status !== RegistrationStatus.REMOVED && existing.status !== RegistrationStatus.REJECTED ? existing.eventItems : [];
     const existingApprovedEventIds = existingApprovedItems.map((item) => item.eventId);
     // 兼项按「人」计数：本人所有报名的项目 + 以搭档身份出现的项目，去重后再加这次提交的项目。
     // 这样换手机号、改姓名写法、当别人的混双搭档，都算在同一个人头上。
@@ -701,19 +700,19 @@ export class CompetitionsService {
       await this.ensureIdentityNotCrossGroup(tx, competition.id, group?.id ?? null, [own.identity, ...[...partners.values()].map(p => p.identity)].filter(Boolean).map(p => p!.fingerprint), existing?.id, submittedEventIds);
       // 名额：新报名人占 1 个组别人数，这次新报的项目各占 1 个项目名额；已通过的选手追加项目（兼项）
       // 不再占组别人数，只看新项目的名额。和上面的赛事锁在同一个事务里，同时抢最后一个名额只会进一个。
-      const appending = existing?.status === RegistrationStatus.APPROVED;
+      const appending = Boolean(existing) && (existing!.status === RegistrationStatus.APPROVED || existing!.status === RegistrationStatus.PENDING);
       await ensureRegistrationCapacity(tx, {
         group,
         newPerson: !appending,
         events: (appending ? newItems : dto.items).flatMap((item) => events.filter((event) => event.id === item.eventId.trim())),
       });
       if (existing) {
-        if (existing.status === RegistrationStatus.APPROVED) {
+        if (existing.status === RegistrationStatus.APPROVED || existing.status === RegistrationStatus.PENDING) {
           const updated = await tx.competitionRegistration.update({
             where: { id: existing.id },
             data: {
               ...(guestAppendTarget ? {} : baseData),
-              status: qualificationPending ? RegistrationStatus.PENDING : RegistrationStatus.APPROVED,
+              status: nextStatus,
               eligibility: { status: qualificationStatus },
               rejectReason: null,
               eventItems: {
@@ -729,7 +728,7 @@ export class CompetitionsService {
               },
             },
           });
-          if (!qualificationPending) await this.createApprovedRegistrationRecords(
+          if (nextStatus === RegistrationStatus.APPROVED) await this.createApprovedRegistrationRecords(
             tx,
             updated,
             existing.reviewedById ?? null,
