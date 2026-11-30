@@ -117,7 +117,7 @@ export function SchoolUnitRanking({
   const [stageLabels, setStageLabels] = useState<Record<string, string>>(presetStageLabels ?? {});
   const [stage, setStage] = useState<string>('');
   const [openUnit, setOpenUnit] = useState<string>('');
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
 
   // 对阵接口只给项目名，学段（小学组/初中组/高中组）从赛事详情的 eventOptions 里取。
   useEffect(() => {
@@ -266,7 +266,7 @@ export function SchoolUnitRanking({
         </div>
       </div>
 
-      <div className={`mt-4 overflow-hidden rounded-lg border border-slate-200 ${collapsed ? 'hidden' : ''}`}>
+      {!collapsed ? <div className="mt-4 overflow-hidden rounded-lg border border-slate-200">
         <div className="grid grid-cols-[44px_1fr_64px] items-center gap-2 bg-slate-50 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-slate-500 sm:grid-cols-[48px_1fr_120px_64px]">
           <span>名次</span>
           <span>单位</span>
@@ -324,7 +324,7 @@ export function SchoolUnitRanking({
             );
           })}
         </ul>
-      </div>
+      </div> : null}
 
       {collapsed ? null : (
         <p className="mt-3 text-[11px] font-semibold text-slate-400">

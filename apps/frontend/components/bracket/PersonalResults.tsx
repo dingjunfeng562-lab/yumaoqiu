@@ -88,6 +88,7 @@ export function PersonalResults({
   const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
   const [stageLabels, setStageLabels] = useState<Record<string, string>>(presetStageLabels ?? {});
   // 默认收起，只显示项目名和冠军，点开才铺完整名次列表。
+  const [collapsed, setCollapsed] = useState(true);
   const [openEvents, setOpenEvents] = useState<Set<string>>(new Set());
 
   useEffect(() => {
@@ -142,28 +143,20 @@ export function PersonalResults({
     );
   }, [brackets, stageLabels, tournamentId]);
 
-  if (!blocks.length) {
-    return (
-      <section className="rounded-xl border border-blue-100 bg-white p-5 shadow-sm">
-        <p className="text-xs font-black uppercase tracking-[0.16em] text-blue-700/70">Individual Results</p>
-        <h2 className="mt-1 text-lg font-black text-slate-900">个人成绩</h2>
-        <p className="mt-2 text-sm font-semibold text-slate-500">比赛成绩出来后，这里按赛制列出各项目决出的名次。</p>
-      </section>
-    );
-  }
-
   return (
     <section className="rounded-xl border border-blue-100 bg-white p-4 shadow-sm sm:p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <button type="button" onClick={() => setCollapsed(value => !value)} aria-expanded={!collapsed} className="flex w-full items-center justify-between gap-3 text-left">
+        <span aria-hidden="true" className="text-blue-700">{collapsed ? '›' : '⌄'}</span>
         <div>
           <p className="text-xs font-black uppercase tracking-[0.16em] text-blue-700/70">Individual Results</p>
           <h2 className="mt-1 text-lg font-black text-slate-900">个人成绩</h2>
           <p className="mt-1 text-xs font-semibold text-slate-500">按赛制决出的名次列出，同轮次淘汰的并列，点击项目可折叠。</p>
         </div>
         <span className="rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-black text-blue-700">{blocks.length} 个项目</span>
-      </div>
+      </button>
 
-      <div className="mt-3 space-y-2">
+      {!collapsed ? <div className="mt-3 space-y-2">
+        {!blocks.length ? <p className="text-sm text-slate-500">比赛成绩公布后显示各项目名次。</p> : null}
         {blocks.map((block) => {
           const open = openEvents.has(block.id);
           const champion = block.rows.find((row) => row.place === 1);
@@ -230,7 +223,7 @@ export function PersonalResults({
             </div>
           );
         })}
-      </div>
+      </div> : null}
     </section>
   );
 }
