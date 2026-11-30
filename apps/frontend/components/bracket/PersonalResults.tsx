@@ -87,7 +87,8 @@ export function PersonalResults({
 }) {
   const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api';
   const [stageLabels, setStageLabels] = useState<Record<string, string>>(presetStageLabels ?? {});
-  const [openEvent, setOpenEvent] = useState<string>('');
+  // 默认收起，只显示项目名和冠军，点开才铺完整名次列表。
+  const [openEvents, setOpenEvents] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (presetStageLabels && Object.keys(presetStageLabels).length) return;
@@ -164,19 +165,31 @@ export function PersonalResults({
 
       <div className="mt-3 space-y-2">
         {blocks.map((block) => {
-          const open = openEvent ? openEvent === block.id : true;
+          const open = openEvents.has(block.id);
+          const champion = block.rows.find((row) => row.place === 1);
           return (
             <div key={block.id} className="overflow-hidden rounded-lg border border-slate-200">
               <button
                 type="button"
-                onClick={() => setOpenEvent(openEvent === block.id ? '' : block.id)}
+                onClick={() =>
+                  setOpenEvents((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(block.id)) next.delete(block.id);
+                    else next.add(block.id);
+                    return next;
+                  })
+                }
+                aria-expanded={open}
                 className="flex w-full items-center justify-between gap-2 bg-slate-50 px-3 py-2 text-left transition hover:bg-slate-100"
               >
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-black text-slate-900">{block.title}</span>
-                  <span className="text-[11px] font-semibold text-slate-500">{block.stage} · {block.rows.length} 人</span>
+                  <span className="block truncate text-[11px] font-semibold text-slate-500">
+                    {block.stage} · {block.rows.length} 人
+                    {champion ? <span className="ml-1 text-amber-700">冠军 {champion.name}</span> : null}
+                  </span>
                 </span>
-                <span className={`text-xs font-black text-slate-400 transition-transform ${open ? 'rotate-90' : ''}`}>›</span>
+                <span className={`shrink-0 text-xs font-black text-slate-400 transition-transform ${open ? 'rotate-90' : ''}`}>›</span>
               </button>
               {open ? (
                 <ol className="divide-y divide-slate-100">
