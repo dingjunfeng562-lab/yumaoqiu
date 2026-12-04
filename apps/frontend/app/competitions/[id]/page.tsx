@@ -131,16 +131,21 @@ export default async function CompetitionDetailPage({ params }: { params: Promis
                   </span>
                 ) : null}
               </div>
-              <div className="absolute bottom-4 left-4 right-4 hidden sm:block sm:bottom-5 sm:left-5 sm:right-5">
-                <h2 className="text-lg font-black leading-tight text-white sm:text-2xl md:text-3xl">
-                  {competition.title}
-                </h2>
-                {competition.subtitle ? (
-                  <p className="mt-1.5 line-clamp-2 text-xs font-semibold text-blue-50/90 sm:mt-2 sm:line-clamp-none sm:text-sm md:text-base">
-                    {competition.subtitle}
-                  </p>
-                ) : null}
-              </div>
+            </div>
+            <div className="border-t border-blue-50 px-4 py-3 sm:px-5 sm:py-4">
+              <h2 className="text-base font-black leading-snug text-slate-900 sm:text-xl">
+                {competition.title}
+              </h2>
+              {competition.subtitle ? (
+                <p className="mt-1 text-xs font-semibold text-slate-500 sm:text-sm">{competition.subtitle}</p>
+              ) : null}
+              <p className="mt-1.5 text-xs font-semibold text-slate-500">
+                {formatDate(competition.startDate)}
+                <span className="mx-1.5 text-slate-300">→</span>
+                {formatDate(competition.endDate)}
+                <span className="mx-1.5 text-slate-300">·</span>
+                {competition.location || '地点待公布'}
+              </p>
             </div>
           </article>
 

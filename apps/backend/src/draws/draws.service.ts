@@ -3408,8 +3408,17 @@ export class DrawsService {
       },
     });
     if (!event) throw new NotFoundException('单项不存在');
-    if (event.format !== Format.SINGLE_ELIMINATION) {
-      throw new BadRequestException('下半区名次赛只用于单淘汰项目；小组赛制请用 A–H 名次赛');
+    // 单淘汰，以及「单淘汰 + 小组名次」这类仍需决出 5-8 名的赛制，都可以补下半区。
+    const supportsLowerPlayoff =
+      event.format === Format.SINGLE_ELIMINATION ||
+      event.format === Format.SINGLE_ELIMINATION_PLUS_GROUP_RANKING;
+    if (!supportsLowerPlayoff) {
+      // 小组+淘汰的项目出线超过 8 人时同样退化成单淘汰，也能补下半区；
+      // 这时判据换成「是否已经存在四场四分之一决赛」。
+      const quarters = await this.prisma.match.count({ where: { eventId, round: 'QF' } });
+      if (event.format !== Format.GROUP_PLUS_KNOCKOUT_STD || quarters !== 4) {
+        throw new BadRequestException('下半区名次赛只用于单淘汰项目；小组赛制请用 A–H 名次赛');
+      }
     }
 
     const existing = await this.prisma.match.findFirst({ where: { eventId, roundNo: 90 } });

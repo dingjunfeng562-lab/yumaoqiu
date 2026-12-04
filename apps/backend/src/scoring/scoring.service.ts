@@ -2364,6 +2364,7 @@ export class ScoringService {
       const secondStageSynced = await this.syncSecondStageFormalMatchCancellation(tx, match);
       if (match.eventId && !secondStageSynced) {
         await this.clearSingleEliminationAdvancement(tx, match);
+        await this.advanceByeAfterBothForfeit(tx, match);
         await this.fillPlayoffMatchesIfReady(tx, match.eventId);
         await this.fillGroupKnockoutIfReady(tx, match.eventId);
       }
@@ -3415,6 +3416,33 @@ export class ScoringService {
     const slots = placeGroupQualifiers(groupCodes, qualifiers);
     const drafts = this.buildEliminationDrafts(slots);
     await this.createKnockoutMatches(tx, eventId, drafts);
+    // 出线超过 8 人时系统只能生成单淘汰，名次最多到第 4。这里把下半区 5-8 名
+    // 四场空赛一并建好：四分之一决赛的负方会自动填进 5-8 名半决赛。
+    await this.ensureLowerPlayoffMatches(tx, eventId);
+  }
+
+  /** 八签淘汰赛建好后补 5-8 名次赛骨架（幂等：已存在就跳过）。 */
+  private async ensureLowerPlayoffMatches(tx: Prisma.TransactionClient, eventId: string) {
+    const quarters = await tx.match.findMany({
+      where: { eventId, round: 'QF' },
+      select: { id: true },
+    });
+    if (quarters.length !== 4) return;
+    const existing = await tx.match.findFirst({ where: { eventId, roundNo: 90 } });
+    if (existing) return;
+    const event = await tx.event.findUnique({
+      where: { id: eventId },
+      select: { defaultMatchMinutes: true, tournament: { select: { defaultMatchMinutes: true } } },
+    });
+    const minutes = event?.defaultMatchMinutes ?? event?.tournament?.defaultMatchMinutes ?? 45;
+    await tx.match.createMany({
+      data: [
+        { eventId, round: 'P5-8名半决赛', roundNo: 90, matchNo: 1, status: MatchStatus.PENDING, durationMinutes: minutes },
+        { eventId, round: 'P5-8名半决赛', roundNo: 90, matchNo: 2, status: MatchStatus.PENDING, durationMinutes: minutes },
+        { eventId, round: 'P5-6名决赛', roundNo: 91, matchNo: 1, status: MatchStatus.PENDING, durationMinutes: minutes },
+        { eventId, round: 'P7-8名决赛', roundNo: 91, matchNo: 2, status: MatchStatus.PENDING, durationMinutes: minutes },
+      ],
+    });
   }
 
   /**
@@ -3800,6 +3828,63 @@ export class ScoringService {
           loserId,
         );
       }
+    }
+  }
+
+  /**
+   * 双方弃权后自动把「轮空」传下去：作废的一场没有胜方，若下一轮的另一个来源已经决出，
+   * 下一轮就只剩一支队伍，直接判其轮空晋级并把队伍写进再下一轮，避免签表卡在空签位上。
+   * 只有当空签位确实来自「双方弃权」时才会触发（PENDING 且只有一侧有队伍）。
+   */
+  private async advanceByeAfterBothForfeit(
+    tx: Prisma.TransactionClient,
+    match: { eventId: string | null; round: string; roundNo: number; matchNo: number },
+  ) {
+    let cursor = { eventId: match.eventId, round: match.round, roundNo: match.roundNo, matchNo: match.matchNo };
+    for (let guard = 0; guard < 12; guard += 1) {
+      if (!cursor.eventId || cursor.roundNo < 1 || isSecondStageFormalRoundNo(cursor.roundNo)) return;
+      const nextMatch = await tx.match.findFirst({
+        where: {
+          eventId: cursor.eventId,
+          roundNo: cursor.roundNo + 1,
+          matchNo: Math.ceil(cursor.matchNo / 2),
+          round: { not: 'BRONZE' },
+        },
+      });
+      if (!nextMatch || nextMatch.status !== MatchStatus.PENDING) return;
+      const winnerSide: 1 | 2 | null = nextMatch.side1Id ? 1 : nextMatch.side2Id ? 2 : null;
+      if (!winnerSide) return;
+
+      await tx.match.update({
+        where: { id: nextMatch.id },
+        data: { status: MatchStatus.COMPLETED, winnerSide, finishedAt: new Date() },
+      });
+      await tx.matchEvent.create({
+        data: {
+          matchId: nextMatch.id,
+          type: MatchEventType.FORFEIT,
+          side: null,
+          note: '对手双方弃权，本场轮空晋级',
+        },
+      });
+      await this.advanceSingleEliminationWinner(
+        tx,
+        {
+          eventId: nextMatch.eventId,
+          round: nextMatch.round,
+          roundNo: nextMatch.roundNo,
+          matchNo: nextMatch.matchNo,
+          side1Id: nextMatch.side1Id,
+          side2Id: nextMatch.side2Id,
+        },
+        winnerSide,
+      );
+      cursor = {
+        eventId: nextMatch.eventId,
+        round: nextMatch.round,
+        roundNo: nextMatch.roundNo,
+        matchNo: nextMatch.matchNo,
+      };
     }
   }
 

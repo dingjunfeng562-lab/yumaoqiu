@@ -1,7 +1,7 @@
 'use client';
 
 import { SecondStageCrossBracket } from './SecondStageCrossBracket';
-import { compactGroupRankLabel, secondStageRankingLimit } from '@/lib/second-stage-ranking';
+import { compactGroupRankLabel, groupRankLabel, secondStageRankingLimit } from '@/lib/second-stage-ranking';
 
 export type SecondStageStatus = 'NOT_STARTED' | 'DRAFT' | 'CONFIRMED' | 'FINISHED' | string;
 export type SecondStageRankingMode = 'TOP_6' | 'TOP_8' | string;
@@ -150,7 +150,7 @@ export function SecondStageBracket({ data }: { data: SecondStageData }) {
                     </span>
                     {slot.sourceLabel ? (
                       <span className="text-xs font-bold text-emerald-700" title={slot.sourceLabel}>
-                        {compactGroupRankLabel(slot.sourceLabel)}
+                        {groupRankLabel(slot.sourceLabel)}
                       </span>
                     ) : null}
                   </span>

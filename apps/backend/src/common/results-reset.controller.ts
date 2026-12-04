@@ -18,6 +18,11 @@ class ConfirmResultsResetDto {
 export class ResultsResetController {
   constructor(private readonly results: ResultsResetService) {}
 
+  @Post('tournaments/:tournamentId/results/clear')
+  resetTournament(@Param('tournamentId') tournamentId: string, @Body() _dto: ConfirmResultsResetDto, @Req() req: { user: AuthActor }) {
+    return this.results.resetTournament(tournamentId, req.user);
+  }
+
   @Post('events/:eventId/results/clear')
   resetEvent(@Param('eventId') eventId: string, @Body() _dto: ConfirmResultsResetDto, @Req() req: { user: AuthActor }) {
     return this.results.resetEvent(eventId, req.user);

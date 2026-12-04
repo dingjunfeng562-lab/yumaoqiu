@@ -30,13 +30,13 @@ export class ResultsResetService {
     }
   }
 
-  async resetTeam(teamCompetitionId: string, actor: AuthActor) {
-    const ownerCheck = await this.prisma.teamCompetition.findUnique({
+  async resetTeam(teamCompetitionId: string, actor: AuthActor, transaction?: Prisma.TransactionClient) {
+    const ownerCheck = await (transaction ?? this.prisma).teamCompetition.findUnique({
       where: { id: teamCompetitionId }, select: { tournamentId: true },
     });
     if (!ownerCheck) throw new NotFoundException('团体赛不存在');
     await this.requireResetPermission(actor, ownerCheck.tournamentId);
-    const result = await this.prisma.$transaction(async tx => {
+    const execute = async (tx: Prisma.TransactionClient) => {
       await tx.$queryRaw`SELECT id FROM TeamCompetition WHERE id = ${teamCompetitionId} FOR UPDATE`;
       const competition = await tx.teamCompetition.findUnique({ where: { id: teamCompetitionId } });
       if (!competition) throw new NotFoundException('团体赛不存在');
@@ -45,6 +45,7 @@ export class ResultsResetService {
       const encounters = await tx.teamMatch.findMany({ where: { teamCompetitionId }, include: { matches: true } });
       if (!encounters.length) throw new ConflictException('当前没有已生成的对阵');
       const matches = encounters.flatMap(encounter => encounter.matches);
+      await tx.matchCheckIn.deleteMany({ where: { match: { teamMatch: { teamCompetitionId } } } });
       await clearMatchResults(tx, { teamMatch: { teamCompetitionId } }, '超级管理员清除比赛成绩，签字作废');
       // 追分赛的累计分单独存在 TeamChaseGame/TeamChaseSegment，必须一起清掉，
       // 否则后台清了比分，裁判端的累计分页仍停在原来的分数上。
@@ -78,24 +79,26 @@ export class ResultsResetService {
         status: 'CANCELLED', decidedById: actor.id, decidedAt: new Date(), decisionRemark: '比赛成绩已清除，原取消申请作废',
       } });
       return { matchesReset: matches.length, matchIds: matches.map(match => match.id), tournamentId: competition.tournamentId };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
-    await this.notify(result.matchIds, result.tournamentId);
+    };
+    const result = transaction ? await execute(transaction) : await this.prisma.$transaction(execute, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
+    if (!transaction) await this.notify(result.matchIds, result.tournamentId);
     return { matchesReset: result.matchesReset };
   }
 
-  async resetEvent(eventId: string, actor: AuthActor) {
-    const ownerCheck = await this.prisma.event.findUnique({
+  async resetEvent(eventId: string, actor: AuthActor, transaction?: Prisma.TransactionClient) {
+    const ownerCheck = await (transaction ?? this.prisma).event.findUnique({
       where: { id: eventId }, select: { tournamentId: true },
     });
     if (!ownerCheck) throw new NotFoundException('单项不存在');
     await this.requireResetPermission(actor, ownerCheck.tournamentId);
-    const result = await this.prisma.$transaction(async tx => {
+    const execute = async (tx: Prisma.TransactionClient) => {
       await tx.$queryRaw`SELECT id FROM Event WHERE id = ${eventId} FOR UPDATE`;
       const event = await tx.event.findUnique({ where: { id: eventId } });
       if (!event) throw new NotFoundException('单项不存在');
       await tx.$queryRaw`SELECT id FROM \`Match\` WHERE eventId = ${eventId} ORDER BY id FOR UPDATE`;
       const matches = await tx.match.findMany({ where: { eventId } });
       if (!matches.length) throw new ConflictException('当前没有已生成的对阵');
+      await tx.matchCheckIn.deleteMany({ where: { match: { eventId } } });
       await clearMatchResults(tx, { eventId }, '超级管理员清除比赛成绩，签字作废');
       const pureElimination = event.format === Format.SINGLE_ELIMINATION || event.format === Format.SINGLE_ELIMINATION_PLUS_GROUP_RANKING;
       const knockout = matches.filter(match => match.roundNo > 0 && !isSecondStageFormalRoundNo(match.roundNo));
@@ -129,9 +132,28 @@ export class ResultsResetService {
         status: 'CANCELLED', decidedById: actor.id, decidedAt: new Date(), decisionRemark: '比赛成绩已清除，原重抽申请作废',
       } });
       return { matchIds: matches.map(match => match.id), tournamentId: event.tournamentId };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
-    await this.notify(result.matchIds, result.tournamentId, eventId);
+    };
+    const result = transaction ? await execute(transaction) : await this.prisma.$transaction(execute, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
+    if (!transaction) await this.notify(result.matchIds, result.tournamentId, eventId);
     return { matchesReset: result.matchIds.length };
+  }
+
+  async resetTournament(tournamentId: string, actor: AuthActor) {
+    await this.requireResetPermission(actor, tournamentId);
+    const result = await this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM Tournament WHERE id = ${tournamentId} FOR UPDATE`;
+      const tournament = await tx.tournament.findUnique({ where: { id: tournamentId }, select: { id: true } });
+      if (!tournament) throw new NotFoundException('赛事不存在');
+      const events = await tx.event.findMany({ where: { tournamentId, matches: { some: {} } }, select: { id: true }, orderBy: { id: 'asc' } });
+      const teams = await tx.teamCompetition.findMany({ where: { tournamentId, teamMatches: { some: {} } }, select: { id: true }, orderBy: { id: 'asc' } });
+      let matchesReset = 0;
+      for (const event of events) matchesReset += (await this.resetEvent(event.id, actor, tx)).matchesReset;
+      for (const team of teams) matchesReset += (await this.resetTeam(team.id, actor, tx)).matchesReset;
+      const matches = await tx.match.findMany({ where: { OR: [{ event: { tournamentId } }, { teamMatch: { teamCompetition: { tournamentId } } }] }, select: { id: true } });
+      return { matchesReset, matchIds: matches.map(match => match.id), eventsReset: events.length, teamsReset: teams.length };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 120000 });
+    await this.notify(result.matchIds, tournamentId);
+    return { matchesReset: result.matchesReset, eventsReset: result.eventsReset, teamsReset: result.teamsReset };
   }
 
   private async notify(matchIds: string[], tournamentId: string, eventId?: string) {

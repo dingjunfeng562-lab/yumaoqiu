@@ -1,7 +1,7 @@
 'use client';
 
 import type { SecondStageMatch } from './SecondStageBracket';
-import { compactGroupRankLabel, includesSecondStageMatch } from '@/lib/second-stage-ranking';
+import { compactGroupRankLabel, groupRankLabel, includesSecondStageMatch } from '@/lib/second-stage-ranking';
 
 // 第二阶段排位赛「交叉树」对阵图：前8初始赛 A vs B / C vs D / E vs F / G vs H，
 // 胜者实线向右进入 1—4 名争夺区，负者虚线交叉向下进入 5—8 名争夺区。
@@ -144,7 +144,7 @@ function SideLine({
   const s = source?.trim();
   const n = name?.trim();
   const slot = s && /^[A-H]$/.test(s) ? s : null;
-  const text = compactGroupRankLabel(n || (slot ? '待定' : s || '待定'));
+  const text = groupRankLabel(n || (slot ? '待定' : s || '待定'));
   const mem = (members ?? []).filter(Boolean);
   // 队员名与队伍名相同时（单打、或双打没设队伍名直接是「甲 / 乙」）不再重复显示。
   const showMembers = mem.length > 1 && mem.join(' / ') !== text;

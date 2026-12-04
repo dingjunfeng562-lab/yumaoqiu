@@ -46,7 +46,7 @@ import {
   type KnockoutBracketData,
 } from '@/components/bracket/KnockoutBracket';
 import { SecondStageBracket, type SecondStageData } from '@/components/bracket/SecondStageBracket';
-import { compactGroupRankLabel, SECOND_STAGE_MAX_RANK, secondStageRankingLimit } from '@/lib/second-stage-ranking';
+import { compactGroupRankLabel, groupRankLabel, SECOND_STAGE_MAX_RANK, secondStageRankingLimit } from '@/lib/second-stage-ranking';
 import { DrawSwapModal } from '@/components/DrawSwapModal';
 import TeamCompetitionGroups from '@/components/TeamCompetitionGroups';
 import ClearResultsButton from '@/components/ClearResultsButton';
@@ -530,14 +530,17 @@ function toBracketParticipant(
 }
 
 function toKnockoutBracketData(data: BracketData): KnockoutBracketData {
-  const firstRound = [...(data.rounds.find((round) => round.roundNo === 1)?.matches ?? [])].sort(
+  // 主对阵只吃 1-89 轮；90/91 是下半区名次赛、100+ 是 A-H 名次赛，单独渲染，
+  // 混进来会让对阵图按 2^n 推轮次数，直接崩掉。
+  const mainRounds = data.rounds.filter((round) => Number(round.roundNo) < 90);
+  const firstRound = [...(mainRounds.find((round) => round.roundNo === 1)?.matches ?? [])].sort(
     (a, b) => a.matchNo - b.matchNo,
   );
   const participants = firstRound.flatMap((match, index) => [
     toBracketParticipant(match.side1, index * 2 + 1),
     toBracketParticipant(match.side2, index * 2 + 2),
   ]);
-  const matches: BracketMatch[] = data.rounds.flatMap((round) =>
+  const matches: BracketMatch[] = mainRounds.flatMap((round) =>
     round.matches.map((match) => ({
       id: match.id,
       roundNo: match.roundNo,
@@ -577,7 +580,7 @@ function toSkeletonBracketData(
     participants: skeleton.participants.map((item) => ({
       id: item.id,
       position: item.position,
-      name: compactGroupRankLabel(item.name),
+      name: groupRankLabel(item.name),
       isBye: item.isBye,
     })),
     matches: skeleton.matches
@@ -593,6 +596,42 @@ function toSkeletonBracketData(
         winnerSide: match.winnerSide,
       })),
   };
+}
+
+// 下半区名次赛（5-8 名）：主对阵图只画 1-89 轮，这四场单独列出来。
+function LowerPlayoffBoard({ data }: { data: BracketData }) {
+  const rounds = data.rounds.filter((round) => Number(round.roundNo) === 90 || Number(round.roundNo) === 91);
+  const matches = rounds
+    .flatMap((round) => round.matches)
+    .sort((a, b) => a.roundNo - b.roundNo || a.matchNo - b.matchNo)
+    .map((match) => ({
+      id: match.id,
+      roundLabel: roundCn(match.round),
+      side1: match.side1 ? sideName(match.side1) : '待定',
+      side2: match.side2 ? sideName(match.side2) : '待定',
+      statusLabel: match.status === 'COMPLETED' ? '已结束' : match.status === 'LIVE' ? '进行中' : '未开始',
+    }));
+  if (!matches.length) return null;
+  return (
+    <section style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 12 }}>
+      <Typography.Title level={5} style={{ marginTop: 0 }}>5-8 名次赛</Typography.Title>
+      <Table
+        rowKey="id"
+        dataSource={matches}
+        pagination={false}
+        size="small"
+        columns={[
+          { title: '轮次', dataIndex: 'roundLabel', key: 'roundLabel' },
+          { title: '1', dataIndex: 'side1', key: 'side1' },
+          { title: '2', dataIndex: 'side2', key: 'side2' },
+          { title: '状态', dataIndex: 'statusLabel', key: 'statusLabel' },
+        ]}
+      />
+      <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+        四分之一决赛打完后，负方自动进 5-8 名半决赛；半决赛胜者进 5-6 名决赛、负者进 7-8 名决赛。
+      </Typography.Text>
+    </section>
+  );
 }
 
 function BracketRenderer({ data }: { data?: BracketData | null }) {
@@ -673,13 +712,19 @@ function BracketRenderer({ data }: { data?: BracketData | null }) {
                   : toKnockoutBracketData(data)
               }
             />
+            <LowerPlayoffBoard data={data} />
           </>
         ) : null}
       </Space>
     );
   }
 
-  return <KnockoutBracket data={toKnockoutBracketData(data)} />;
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <KnockoutBracket data={toKnockoutBracketData(data)} />
+      <LowerPlayoffBoard data={data} />
+    </Space>
+  );
 }
 
 export default function DrawsPage() {
@@ -748,7 +793,7 @@ export default function DrawsPage() {
   const secondStageCandidates = useMemo(() => {
     if (isStandardSecondStageFormat && standardEligibleEntrants.length > 0) {
       return standardEligibleEntrants.map((entrant) => {
-        const sourceLabel = compactGroupRankLabel(`${entrant.group ?? '-'}组第${entrant.rank ?? '-'}名`);
+        const sourceLabel = groupRankLabel(`${entrant.group ?? '-'}组第${entrant.rank ?? '-'}名`);
         return { value: entrant.playerId, label: `${entrant.playerName ?? '待定'} · ${sourceLabel}` };
       });
     }
@@ -782,7 +827,7 @@ export default function DrawsPage() {
   const slotSourceLabelMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const slot of tomatoCrossDraft?.slots ?? visibleBracket?.secondStage?.slots ?? []) {
-      if (slot.sourceLabel) map.set(slot.slot, compactGroupRankLabel(slot.sourceLabel));
+      if (slot.sourceLabel) map.set(slot.slot, groupRankLabel(slot.sourceLabel));
     }
     return map;
   }, [tomatoCrossDraft, visibleBracket?.secondStage?.slots]);
@@ -1291,7 +1336,7 @@ export default function DrawsPage() {
           <Button icon={<SwapOutlined />} onClick={() => setSwapEventOpen(true)} disabled={!selectedEventId}>
             换签位
           </Button>
-          <ClearResultsButton scope="event" id={selectedEventId} token={token} disabled={loading || !selectedEventId || !bracket?.currentDraw} onChanged={refreshDraw} />
+          <ClearResultsButton scope="tournament" id={selectedTournamentId} tournamentName={tournaments.find(item => item.id === selectedTournamentId)?.name} token={token} disabled={loading || !selectedTournamentId} onChanged={async () => { await refreshDraw(); if (selectedTeamCompetitionId) await refreshTeamCompetition(); }} />
           {userRole === 'ROOT' && (
             <Popconfirm
               title="清空该赛事下所有单项的抽签、对阵与比赛结果（报名名单保留），且无法撤销，确认继续？"

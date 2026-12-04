@@ -17,7 +17,7 @@ import {
   roundTitle,
   type ParsedGame,
 } from '@/lib/match-display';
-import { compactGroupRankLabel } from '@/lib/second-stage-ranking';
+import { compactGroupRankLabel, groupRankLabel } from '@/lib/second-stage-ranking';
 import { matchesSearch } from '@/lib/search-text';
 import { useLiveBrackets } from '@/lib/use-live-brackets';
 import { HighlightText, SearchBox, replaceSearchParam } from './SearchBox';
@@ -126,7 +126,7 @@ function skeletonLabel(bracket: KnockoutBracketData, match: BracketMatch, side: 
   if (!id) return null;
   const participant = skeleton.participants.find((item) => item.id === id);
   if (!participant) return '待定';
-  return participant.isBye ? '轮空' : compactGroupRankLabel(participant.name);
+  return participant.isBye ? '轮空' : groupRankLabel(participant.name);
 }
 
 function bracketMatchView(

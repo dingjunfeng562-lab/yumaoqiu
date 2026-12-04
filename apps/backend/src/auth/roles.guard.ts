@@ -34,6 +34,31 @@ export class RolesGuard implements CanActivate {
     // Native workflows retain public access and their own referee grants.
     if (['AuthController', 'PhotosController', 'CompetitionsController'].includes(controller)) return true;
     if (controller === 'ScoringController' && ((features?.length === 1 && features[0] === 'REFEREE') || !hasPermission(user, 'SCORING'))) return true;
+    // A manager may officiate another manager's tournament after scanning its referee code.
+    // Shared scoring actions must accept the assigned-referee scope as well as ownership.
+    if (controller === 'ScoringController' && features?.includes('REFEREE') && features.includes('SCORING') && hasPermission(user, 'REFEREE') && params.id) {
+      const assigned = await this.prisma.match.findUnique({
+        where: { id: params.id },
+        select: {
+          refereeId: true, refereeClaimExpiresAt: true, status: true,
+          event: { select: { tournamentId: true } },
+          teamMatch: { select: { teamCompetition: { select: { tournamentId: true } } } },
+        },
+      });
+      const tournamentId = assigned?.event?.tournamentId ?? assigned?.teamMatch?.teamCompetition.tournamentId;
+      if (assigned?.refereeId === user.id && tournamentId) {
+        const grant = await this.prisma.refereeTournamentGrant.findUnique({
+          where: { tournamentId_userId: { tournamentId, userId: user.id } },
+          select: { tournament: { select: { isArchived: true } } },
+        });
+        const expired = assigned.refereeClaimExpiresAt && assigned.refereeClaimExpiresAt <= new Date()
+          && ['PENDING', 'LIVE'].includes(assigned.status);
+        if (!expired) {
+          const tournament = grant?.tournament ?? await this.prisma.tournament.findUnique({ where: { id: tournamentId }, select: { isArchived: true } });
+          if (tournament && !tournament.isArchived) return true;
+        }
+      }
+    }
     if (controller === 'DrawsController' && !hasPermission(user, 'DRAWS')) {
       const event = await this.prisma.event.findUnique({ where: { id: params.eventId }, select: { tournamentId: true } });
       const grant = event && await this.prisma.refereeTournamentGrant.findUnique({ where: { tournamentId_userId: { tournamentId: event.tournamentId, userId: user.id } } });
