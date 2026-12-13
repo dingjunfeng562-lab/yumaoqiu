@@ -19,6 +19,7 @@ import {
   ScoringRule,
   TournamentApprovalStatus,
   TournamentStatus,
+  UserStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ScoringGateway } from '../scoring/scoring.gateway';
@@ -90,14 +91,40 @@ export class TournamentsService {
     return this.getScreenSettings(id);
   }
 
-  async create(dto: CreateTournamentDto, user?: AuthUser) {
+  validateCreateInput(dto: CreateTournamentDto) {
     const groups = this.resolveCreateGroups(dto);
     this.validateTournamentInput(dto, undefined, groups, dto.customGroups?.some(group => group.eventTypes.length > 0));
+    return groups;
+  }
+
+  async create(dto: CreateTournamentDto, user?: AuthUser, aiDraft?: { id: string; revision: number; signal: AbortSignal; onCreate?: (tx: Prisma.TransactionClient, tournamentId: string) => Promise<void> }) {
+    const aiDraftId = aiDraft?.id;
+    const manualGroups = aiDraft ? undefined : this.validateCreateInput(dto);
     const superAdmin = isSuperAdmin(user);
     return this.prisma.$transaction(async (tx) => {
+      if (aiDraft) {
+        if (!user?.id) throw new ForbiddenException('当前账号没有创建赛事权限');
+        await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${user.id} FOR UPDATE`;
+        const actor = await tx.user.findUnique({ where: { id: user.id }, select: { role: true, permissions: true, status: true, mustChangePassword: true } });
+        if (!actor || actor.status !== UserStatus.ACTIVE || actor.mustChangePassword || (actor.role !== Role.ROOT && actor.role !== Role.ADMIN) || !hasPermission(actor, 'TOURNAMENTS')) {
+          throw new ForbiddenException('当前账号没有创建赛事权限');
+        }
+        await tx.$queryRaw`SELECT id FROM AiTournamentDraft WHERE id = ${aiDraft.id} FOR UPDATE`;
+        const draft = await tx.aiTournamentDraft.findUnique({ where: { id: aiDraft.id } });
+        if (!draft || draft.userId !== user.id) throw new NotFoundException('建赛草稿不存在');
+        if (draft.status === 'COMPLETED' && draft.tournamentId) {
+          return tx.tournament.findUniqueOrThrow({ where: { id: draft.tournamentId }, include: this.detailInclude() });
+        }
+        const payload = draft.payload as { revision?: number } | null;
+        if (draft.status !== 'COLLECTING' || payload?.revision !== aiDraft.revision) {
+          throw new ConflictException('建赛信息已修改或取消，请继续最新一轮');
+        }
+      }
+      aiDraft?.signal.throwIfAborted();
+      const groups = manualGroups ?? this.validateCreateInput(dto);
       // showOnHome 只留给已审核通过的赛事——新建后还在待审核的赛事
       // 不应该抢走首页推荐位。
-      if (dto.showOnHome && superAdmin) {
+      if (!aiDraftId && dto.showOnHome && superAdmin) {
         await tx.tournament.updateMany({ data: { showOnHome: false } });
       }
 
@@ -119,14 +146,12 @@ export class TournamentsService {
           registrationCodeEnabled: true,
           // 只有超级管理员(ROOT)本人创建的赛事才直接通过审核；
           // 其他账号（包括管理员）新建的赛事一律待审核，审核通过前不能记分。
-          approvalStatus: user?.role === Role.ROOT
-            ? TournamentApprovalStatus.APPROVED
-            : TournamentApprovalStatus.PENDING,
+          approvalStatus: aiDraftId ? TournamentApprovalStatus.PENDING : user?.role === Role.ROOT ? TournamentApprovalStatus.APPROVED : TournamentApprovalStatus.PENDING,
           submittedById: user?.id ?? null,
-          approvedById: user?.role === Role.ROOT ? user.id : null,
-          approvedAt: user?.role === Role.ROOT ? new Date() : null,
-          isPublished: user?.role === Role.ROOT,
-          showOnHome: superAdmin ? Boolean(dto.showOnHome) : false,
+          approvedById: aiDraftId ? null : user?.role === Role.ROOT ? user.id : null,
+          approvedAt: aiDraftId ? null : user?.role === Role.ROOT ? new Date() : null,
+          isPublished: aiDraftId ? false : user?.role === Role.ROOT,
+          showOnHome: !aiDraftId && superAdmin ? Boolean(dto.showOnHome) : false,
         },
       });
 
@@ -137,6 +162,11 @@ export class TournamentsService {
       await this.syncEvents(tx, tournament.id, groups.school);
       await this.syncVenues(tx, tournament.id, dto.venueNames);
       await this.syncTeamCompetition(tx, tournament.id, dto);
+      if (aiDraftId) {
+        aiDraft?.signal.throwIfAborted();
+        await aiDraft?.onCreate?.(tx, tournament.id);
+        await tx.aiTournamentDraft.update({ where: { id: aiDraftId }, data: { status: 'COMPLETED', tournamentId: tournament.id } });
+      }
 
       const created = await tx.tournament.findUniqueOrThrow({
         where: { id: tournament.id },

@@ -829,7 +829,9 @@ export class SchedulingService {
     }
     await this.prisma.tournament.update({ where: { id: dto.tournamentId }, data: {
       schedulingSettings: { dailyStartTime: dto.dailyStartTime ?? tournament.dailyStartTime,
-        dailyEndTime: dto.dailyEndTime ?? tournament.dailyEndTime, breakMinutes, breakPeriods: (dto.breakPeriods ?? []).map(p => ({ startTime: p.startTime, durationMinutes: p.durationMinutes })) },
+        dailyEndTime: dto.dailyEndTime ?? tournament.dailyEndTime, breakMinutes,
+        playerRestMinutes: dto.playerRestMinutes ?? 0, crossEventGapMatches: dto.crossEventGapMatches ?? 0,
+        matchMinutes, breakPeriods: (dto.breakPeriods ?? []).map(p => ({ startTime: p.startTime, durationMinutes: p.durationMinutes })) },
     } });
     await this.audit(dto.tournamentId, 'AUTO', allScheduled.filter(m => adjustableIds.has(m.id)).map(m => this.placement(m)),
       projected.filter(m => adjustableIds.has(m.id)).map(m => this.placement(m)), actorId);
@@ -947,6 +949,108 @@ export class SchedulingService {
     const match = await this.prisma.match.findUnique({ where: { id: matchId }, include: { event: true } });
     if (!match) throw new NotFoundException('场次不存在');
     return match.event?.tournamentId ?? this.resolveTeamMatchTournamentId(match.teamMatchId);
+  }
+
+  // This read-only preview deliberately proposes at most one singles/doubles match.
+  // The caller must check tournament access and obtain sign-ins from the staff board.
+  async previewDispatch(tournamentId: string, signIns: ReadonlyMap<string, readonly [string, string]>, now = new Date()) {
+    const { tournament, all, venues } = await this.boardContext(tournamentId);
+    const day = this.scheduleDay(now);
+    const snapshotAt = now.toISOString();
+    const noCandidate = (reason: string) => ({ snapshotAt, candidate: null, reason });
+    if (!this.tournamentDays(tournament).includes(day)) return noCandidate('当前日期不在赛事比赛日期内');
+    const courtOptions = venues.filter(v => v.isActive);
+    if (!courtOptions.length) return noCandidate('没有已启用的场地');
+
+    const settings = (tournament.schedulingSettings ?? {}) as {
+      dailyStartTime?: string; dailyEndTime?: string; breakPeriods?: AutoScheduleDto['breakPeriods']; breakMinutes?: number;
+      playerRestMinutes?: number; crossEventGapMatches?: number; matchMinutes?: number;
+    };
+    const window = this.parseDailyWindow(settings.dailyStartTime ?? tournament.dailyStartTime,
+      settings.dailyEndTime ?? tournament.dailyEndTime, settings.breakPeriods);
+    const gap = settings.breakMinutes ?? tournament.breakMinutes;
+    const rest = Math.max(gap, settings.playerRestMinutes ?? 0) * 60_000;
+    const crossRest = (settings.crossEventGapMatches ?? 0) * ((settings.matchMinutes ?? tournament.defaultMatchMinutes) + gap) * 60_000;
+    const start = Math.ceil(+now / 60_000) * 60_000;
+    if (this.scheduleDay(start) !== day) return noCandidate('当天已没有可复核时段');
+    const candidates = all.filter(m => m.eventId && !m.teamMatchId && m.status === MatchStatus.PENDING && !m.startedAt
+      && !m.isBye && !m.scheduleLocked && m.dependenciesReady && m.side1 && m.side2 && m.scheduledAt
+      && this.scheduleDay(m.scheduledAt) === day && +m.scheduledAt <= +now && signIns.has(m.id))
+      .sort((a, b) => +a.scheduledAt! - +b.scheduledAt! || a.roundNo - b.roundNo || a.matchNo - b.matchNo || a.id.localeCompare(b.id));
+    if (!candidates.length) return noCandidate('没有已到计划时间、双方签到且前序就绪的未锁定单项场次');
+
+    const refs = await this.prisma.match.findMany({ where: { id: { in: candidates.map(match => match.id) } },
+      select: { id: true, refereeId: true, status: true, scheduledAt: true, durationMinutes: true, side1Id: true, side2Id: true,
+      startedAt: true, forfeitedSide: true, checkIns: { select: { side: true, entrantKey: true } },
+      referee: { select: { role: true, status: true, mustChangePassword: true,
+        refereeTournamentGrants: { where: { tournamentId }, select: { tournamentId: true } },
+        refereeCourtAssignments: { where: { venue: { tournamentId } }, select: { venueId: true } },
+      } },
+    } });
+    const refereeIds = [...new Set(refs.flatMap(row => row.refereeId ? [row.refereeId] : []))];
+    const refereeMatches = refereeIds.length ? await this.prisma.match.findMany({
+      where: { refereeId: { in: refereeIds }, OR: [
+        { status: MatchStatus.LIVE },
+        { status: MatchStatus.PENDING, OR: [{ startedAt: { not: null } }, { scheduledAt: { not: null } }] },
+      ] },
+      select: { id: true, refereeId: true, status: true, startedAt: true, scheduledAt: true, durationMinutes: true },
+    }) : [];
+    const byId = new Map(refs.map(row => [row.id, row]));
+    for (const match of candidates) {
+      if (!Number.isInteger(match.durationMinutes) || match.durationMinutes < 1 || match.durationMinutes > this.longestPlayableMinutes(window)
+        || this.normalizeToDailyWindow(start, match.durationMinutes, window) !== start
+        || this.outsideGroupDates(match.allowedDates, new Date(start))) continue;
+      const end = start + match.durationMinutes * 60_000;
+      const players = new Set(this.matchPlayerIds(match));
+      if (!players.size || match.side1!.playerIds.some(id => match.side2!.playerIds.includes(id))) continue;
+      const referee = byId.get(match.id);
+      const signed = signIns.get(match.id)!;
+      if (!referee || referee.status !== MatchStatus.PENDING || referee.startedAt || referee.forfeitedSide !== null
+        || referee.side1Id !== match.side1Id || referee.side2Id !== match.side2Id
+        || referee.scheduledAt?.getTime() !== match.scheduledAt?.getTime() || referee.durationMinutes !== match.durationMinutes) continue;
+      const currentKeys = [match.side1!, match.side2!].map(side =>
+        createHash('sha256').update(JSON.stringify([side.id, ...side.playerIds])).digest('hex'));
+      if (!currentKeys.every((key, i) => key === signed[i] && referee.checkIns.some(checkIn => checkIn.side === i + 1 && checkIn.entrantKey === key))) continue;
+      if (!referee.refereeId || referee.referee?.role !== 'REFEREE' || referee.referee.status !== 'ACTIVE'
+        || referee.referee.mustChangePassword || !referee.referee.refereeTournamentGrants.length) continue;
+      const hasOverlap = (begin: number, finish: number, padding = 0) => start < finish + padding && begin - padding < end;
+      if (refereeMatches.some(item => item.id !== match.id && item.refereeId === referee.refereeId
+        && (item.status === MatchStatus.LIVE || item.startedAt || (item.scheduledAt
+          && hasOverlap(+item.scheduledAt, +item.scheduledAt + item.durationMinutes * 60_000))))) continue;
+      const others = all.filter(item => item.id !== match.id && item.status !== MatchStatus.CANCELLED && !item.isBye);
+      const blocked = others.some(item => {
+        const sharesPlayer = this.matchPlayerIds(item).some(id => players.has(id));
+        const isRunning = item.status === MatchStatus.LIVE || (!!item.startedAt && item.status === MatchStatus.PENDING);
+        const plannedOverlap = Boolean(item.scheduledAt && hasOverlap(+item.scheduledAt, +item.scheduledAt + item.durationMinutes * 60_000));
+        // The legacy scheduler does not resolve team lineups into individual player IDs.
+        if (item.teamMatchId && (isRunning || (item.status === MatchStatus.PENDING && plannedOverlap)
+          || (item.status === MatchStatus.COMPLETED && item.finishedAt && +item.finishedAt + Math.max(rest, crossRest) > start))) return true;
+        if (!sharesPlayer) return false;
+        if (isRunning) return true;
+        const padding = Math.max(rest, item.eventId !== match.eventId ? crossRest : 0);
+        if (item.status === MatchStatus.COMPLETED) {
+          if (item.finishedAt) return +item.finishedAt + padding > start;
+          return !item.scheduledAt || this.scheduleDay(item.scheduledAt) === day;
+        }
+        return Boolean(item.scheduledAt && hasOverlap(+item.scheduledAt, +item.scheduledAt + item.durationMinutes * 60_000, padding));
+      });
+      if (blocked) continue;
+      for (const venue of courtOptions) {
+        if (match.allowedVenueIds && !match.allowedVenueIds.includes(venue.id)) continue;
+        const assignedCourts = referee.referee.refereeCourtAssignments;
+        if (assignedCourts.length && !assignedCourts.some(assignment => assignment.venueId === venue.id)) continue;
+        if (others.some(item => item.venueId === venue.id && (item.status === MatchStatus.LIVE
+          || (!!item.startedAt && item.status === MatchStatus.PENDING)
+          || (item.status === MatchStatus.COMPLETED && item.finishedAt && +item.finishedAt + gap * 60_000 > start)
+          || (item.scheduledAt && hasOverlap(+item.scheduledAt, +item.scheduledAt + item.durationMinutes * 60_000, gap * 60_000))))) continue;
+        return { snapshotAt, candidate: {
+          matchId: match.id, matchNo: match.matchNo, eventLabel: match.eventTypeLabel,
+          venueId: venue.id, venueName: venue.name, plannedAt: match.scheduledAt!.toISOString(),
+          proposedAt: new Date(start).toISOString(), status: 'NEEDS_MANUAL_REVIEW' as const,
+        }, reason: '需核对现场占用、场地保留及裁判到岗；未修改现有赛程' };
+      }
+    }
+    return noCandidate('没有通过已知场地、选手休息和裁判校验的候选，请在排程页复核');
   }
 
   async previewMatchSchedule(matchId: string, dto: UpdateMatchScheduleDto) {

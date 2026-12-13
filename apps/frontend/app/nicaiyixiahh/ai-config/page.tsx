@@ -36,6 +36,11 @@ import {
 } from '@ant-design/icons';
 import { apiFetch } from '@/lib/api';
 import { useCurrentAccess } from '@/lib/use-current-role';
+import { AiPointsPanel } from './AiPointsPanel';
+import { AiModelUsagePanel } from './AiModelUsagePanel';
+import { AiModelCostRatePanel } from './AiModelCostRatePanel';
+import { AiPointExchangeRatePanel } from './AiPointExchangeRatePanel';
+import { AiPaidDebitPanel } from './AiPaidDebitPanel';
 
 type AiConfigResponse = {
   id: string;
@@ -514,6 +519,20 @@ export default function AdminAiConfigPage() {
             </Col>
           </Row>
         </Form>
+        {access.role === 'ROOT' && config ? (
+          <AiPointsPanel key={session?.user?.id} token={token} savedModelName={config.modelName} operatorId={session?.user?.id} />
+        ) : null}
+        {access.role === 'ROOT' && config ? (
+          <AiModelCostRatePanel key={JSON.stringify([session?.user?.id, config.provider, config.modelName])}
+            token={token} provider={config.provider} modelId={config.modelName} />
+        ) : null}
+        {access.role === 'ROOT' ? (
+          <AiPointExchangeRatePanel key={JSON.stringify([session?.user?.id, token])} token={token} />
+        ) : null}
+        {access.role === 'ROOT' ? (
+          <AiPaidDebitPanel key={JSON.stringify([session?.user?.id, token])} token={token} />
+        ) : null}
+        {access.role === 'ROOT' ? <AiModelUsagePanel key={session?.user?.id} token={token} /> : null}
       </Space>
     </div>
   );

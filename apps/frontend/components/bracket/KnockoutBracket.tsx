@@ -352,10 +352,15 @@ function KnockoutBracketView({
     () => data.matches.filter((match) => !isGroupStageMatch(match)),
     [data.matches],
   );
+  // 90/91 are placement-round identifiers, not depths in the knockout tree.
+  const treeInputMatches = useMemo(
+    () => bracketInputMatches.filter((match) => Number.isInteger(match.roundNo) && match.roundNo > 0 && match.roundNo < 90),
+    [bracketInputMatches],
+  );
   const hasGroupStageMatches = groupStageInputMatches.length > 0;
   const hasBracketMatches = bracketInputMatches.length > 0;
   // 只要有淘汰赛对阵就允许树形视图；小组赛和淘汰赛同页时也能看树。
-  const canShowTree = hasBracketMatches;
+  const canShowTree = treeInputMatches.length > 0;
   const groupRosters = data.groups ?? [];
   // 每组出线名额：从第二阶段骨架的「X组第N名」占位里取最大值，取不到按 2 人。
   const qualifiersPerGroup = useMemo(() => {
@@ -400,7 +405,7 @@ function KnockoutBracketView({
     const ordered = [...data.participants].sort((a, b) => a.position - b.position);
     const minSize = Math.max(
       ordered.length,
-      bracketInputMatches.reduce((max, match) => Math.max(max, 2 ** match.roundNo), 2),
+      treeInputMatches.reduce((max, match) => Math.max(max, 2 ** Math.min(match.roundNo, 16)), 2),
     );
     const bracketSize = nextPowerOfTwo(minSize);
     const slotMap = new Map(ordered.map((slot) => [slot.position, slot]));
@@ -415,7 +420,7 @@ function KnockoutBracketView({
         }
       );
     });
-  }, [bracketInputMatches, data.participants]);
+  }, [treeInputMatches, data.participants]);
 
   const [slots, setSlots] = useState(baseSlots);
   const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(null);
@@ -491,7 +496,7 @@ function KnockoutBracketView({
     if (hasGroupStageMatches) {
       return [...new Set(bracketInputMatches.map((match) => match.roundNo))].sort((a, b) => a - b);
     }
-    return Array.from({ length: roundCount }, (_, index) => index + 1);
+    return [...new Set([...Array.from({ length: roundCount }, (_, index) => index + 1), ...bracketInputMatches.map((match) => match.roundNo)])].sort((a, b) => a - b);
   }, [bracketInputMatches, hasBracketMatches, hasGroupStageMatches, roundCount]);
 
   useEffect(() => {
@@ -753,7 +758,7 @@ function KnockoutBracketView({
           totalH={totalH}
           roundCount={roundCount}
           bracketSize={bracketSize}
-          matches={matches}
+          matches={matches.filter((match) => match.roundNo <= roundCount)}
           matchByKey={matchByKey}
           searchIds={searchIds}
           colStride={colStride}

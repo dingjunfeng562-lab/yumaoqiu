@@ -8,5 +8,6 @@ import { CheckInService } from './check-in.service';
   imports: [PrismaModule, ScoringModule],
   controllers: [CheckInController, PublicCheckInController],
   providers: [CheckInService],
+  exports: [CheckInService],
 })
 export class CheckInModule {}

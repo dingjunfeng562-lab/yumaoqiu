@@ -295,6 +295,7 @@ model User {
   @@index([inviteCodeId])
   @@index([managerId])
   refereeCourtAssignments RefereeCourtAssignment[]
+  aiTournamentDrafts AiTournamentDraft[]
 }
 
 model Announcement {
@@ -1915,4 +1916,181 @@ model RefereeCourtAssignment {
   @@id([venueId, userId])
   @@index([userId])
   @@map("referee_court_assignment")
+}
+
+
+model AiTournamentDraft {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payload        Json
+  status         String   @default("PREPARED") @db.VarChar(16)
+  tournamentId   String?  @unique
+  confirmationKey String? @unique @db.VarChar(80)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([userId, status, createdAt])
+}
+
+model AiPointAccount {
+  userId          String   @id
+  enabled         Boolean  @default(false)
+  available       Int      @default(0)
+  reserved        Int      @default(0)
+  updatedAt       DateTime @updatedAt
+}
+
+model AiFeaturePrice {
+  modelId     String   @db.VarChar(191)
+  feature     String   @db.VarChar(32)
+  points      Int
+  version     String   @db.VarChar(36)
+  operatorId  String
+  updatedAt   DateTime @updatedAt
+
+  @@id([modelId, feature])
+}
+
+model AiConversation {
+  id           String   @id @default(uuid()) @db.Char(36)
+  userId       String
+  mode         String   @db.VarChar(16)
+  tournamentId String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  deletedAt    DateTime?
+  requests     AiPointRequest[]
+
+  @@index([userId, mode, tournamentId, deletedAt, updatedAt, id], map: "AiConversation_scope_idx")
+}
+
+model AiPointRequest {
+  id          String   @id @default(cuid())
+  userId      String
+  messageId   String   @db.VarChar(36)
+  fingerprint String   @db.Char(64)
+  modelId     String   @db.VarChar(191)
+  feature     String   @db.VarChar(32)
+  version     String   @db.VarChar(36)
+  tournamentId String?
+  points      Int
+  status      String   @db.VarChar(16)
+  result      Json?
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  costRateSnapshot Json?
+  paidProjectId String?
+  paidAttemptAt DateTime?
+  paidReceiptId String? @unique
+  modelCalls AiModelCall[]
+  conversationId String? @db.Char(36)
+  conversation AiConversation? @relation(fields: [conversationId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, messageId])
+  @@index([conversationId, createdAt, id])
+  @@index([userId, status, expiresAt])
+  @@index([userId, createdAt])
+  @@index([tournamentId, createdAt])
+  @@index([tournamentId, status, expiresAt])
+}
+
+model AiModelCostRate {
+  provider    String   @db.VarChar(64)
+  modelId     String   @db.VarChar(191)
+  inputRate   Decimal  @db.Decimal(12, 6)
+  cachedRate  Decimal? @db.Decimal(12, 6)
+  outputRate  Decimal  @db.Decimal(12, 6)
+  version     String   @db.VarChar(36)
+  operatorId  String
+  updatedAt   DateTime @updatedAt
+
+  @@id([provider, modelId])
+}
+
+model AiModelCall {
+  id           String         @id @default(cuid())
+  requestId    String
+  request      AiPointRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  phase        String         @db.VarChar(16)
+  outcome      String         @db.VarChar(16)
+  inputTokens  Int?
+  outputTokens Int?
+  cachedTokens Int?
+  totalTokens  Int?
+  estimatedCostCny Decimal? @db.Decimal(22, 12)
+  durationMs   Int
+  createdAt    DateTime       @default(now())
+
+  @@index([requestId, createdAt])
+  @@index([createdAt, id])
+}
+
+model AiDailyGenerationUsage {
+  day  String @id @db.Char(10)
+  used Int    @default(0)
+}
+
+model AiPointExchangeRate {
+  projectId       String
+  version         Int
+  previousPoints  Int
+  pointsPerYuan   Int
+  operatorId      String
+  effectiveAt     DateTime @default(now())
+
+  @@id([projectId, version])
+}
+
+model AiPointPurchase {
+  id              String   @id @default(cuid())
+  userId          String
+  clientOrderId   String   @db.Char(36)
+  projectId       String
+  skuId           String
+  amountFen       Int
+  points          Int
+  pointsPerYuan   Int
+  exchangeVersion Int @default(0)
+  priceVersion    Int
+  quoteVersion    String   @db.Char(64)
+  status          String   @default("CREATING") @db.VarChar(16)
+  purchaseUrl     String?  @db.Text
+  purchaseAttemptAt DateTime?
+  expiresAt       DateTime?
+  tradeNo         String?  @unique
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([userId, clientOrderId])
+}
+
+model AiPointGrantBatch {
+  operatorId  String
+  batchId     String   @db.Char(36)
+  fingerprint String   @db.Char(64)
+  createdAt   DateTime @default(now())
+
+  @@id([operatorId, batchId])
+}
+
+model AiPointLedger {
+  id              String   @id @default(cuid())
+  userId          String
+  operatorId      String?
+  requestId       String?
+  batchId         String?  @db.Char(36)
+  operation       String   @db.VarChar(16)
+  points          Int
+  availableBefore Int
+  availableAfter  Int
+  reservedBefore  Int
+  reservedAfter   Int
+  reason          String?  @db.VarChar(200)
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([requestId])
 }

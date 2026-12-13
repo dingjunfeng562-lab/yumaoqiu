@@ -3,8 +3,8 @@
 export const dynamic = 'force-dynamic';
 
 import Image from 'next/image';
-import { useEffect, useRef, useState } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { Suspense, useEffect, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { signOut, useSession } from 'next-auth/react';
 import {
   Badge,
@@ -56,6 +56,8 @@ import {
 import { apiFetch } from '@/lib/api';
 import { canAccessAdminPage, firstAdminPage } from '@/lib/admin-permissions';
 import { useCurrentAccess } from '@/lib/use-current-role';
+import { AiShuttleChat } from '@/components/home/AiShuttleChat';
+import { pageTournamentId } from '@/components/home/ai-page-event-context';
 
 const { Header, Sider, Content } = Layout;
 const MOBILE_QUERY = '(max-width: 1023px)';
@@ -141,6 +143,12 @@ function MaintenanceBanner({ role, onManage }: { role?: string; onManage?: () =>
       ) : null}
     </div>
   );
+}
+
+function AdminAiShuttle({ token }: { token?: string }) {
+  const pathname = usePathname();
+  const query = useSearchParams();
+  return <AiShuttleChat token={token} adminMode currentPageTournamentId={pageTournamentId(pathname, query)} />;
 }
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
@@ -654,6 +662,9 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         >
           {access.ready && canAccessAdminPage(role, pathname, access.permissions) ? children : null}
         </Content>
+        <Suspense fallback={null}>
+          <AdminAiShuttle token={token} />
+        </Suspense>
         <Modal
           title="修改密码"
           open={passwordOpen}

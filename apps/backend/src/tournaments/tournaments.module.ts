@@ -9,6 +9,7 @@ import { TeamCompetitionsModule } from '../team-competitions/team-competitions.m
 @Module({
   imports: [ImageModerationModule, TeamCompetitionsModule, ScoringModule],
   providers: [TournamentsService, TournamentStatusScheduler],
+  exports: [TournamentsService],
   controllers: [TournamentsController],
 })
 export class TournamentsModule {}

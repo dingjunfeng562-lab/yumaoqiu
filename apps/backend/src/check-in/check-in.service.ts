@@ -83,8 +83,8 @@ export class CheckInService {
   }
 
   /** 工作人员签到页：每次现查，按账号可管理的赛事限定。 */
-  board(tournamentId: string, actor: AuthActor) {
-    return this.loadBoard(tournamentId, actor);
+  board(tournamentId: string, actor: AuthActor, db: Prisma.TransactionClient = this.prisma) {
+    return this.loadBoard(tournamentId, actor, db);
   }
 
   /** 观众页：按赛事共用缓存，同一数据版本最多缓存 100 个赛事，再多的（多半是乱填的 id）每次现查。 */
@@ -101,18 +101,18 @@ export class CheckInService {
     return board;
   }
 
-  private async loadBoard(tournamentId: string, actor?: AuthActor) {
-    const tournament = await this.prisma.tournament.findFirst({
+  private async loadBoard(tournamentId: string, actor?: AuthActor, db: Prisma.TransactionClient = this.prisma) {
+    const tournament = await db.tournament.findFirst({
       where: { id: tournamentId, ...(actor ? tournamentScope(actor) : { isPublished: true, isArchived: false, approvalStatus: 'APPROVED' as const }) },
       select: { id: true, name: true, startDate: true, endDate: true, isPublished: true, isArchived: true, approvalStatus: true },
     });
     if (!tournament) throw new NotFoundException('赛事不存在或尚未公开');
     const [venues, matches] = await Promise.all([
-      this.prisma.venue.findMany({
+      db.venue.findMany({
         where: { tournamentId }, select: { id: true, name: true, isActive: true },
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
       }),
-      this.prisma.match.findMany({
+      db.match.findMany({
         where: { OR: [
           { event: { tournamentId, ...(!actor ? { drawPublished: true } : {}) } },
           { teamMatch: { teamCompetition: { tournamentId, ...(!actor ? { isPublished: true } : {}) } } },
@@ -126,7 +126,7 @@ export class CheckInService {
     const visible = matches.filter((match) => !(
       match.eventId && !match.side1Id && !match.side2Id && match.status === 'PENDING' && !match.scheduledAt
     ));
-    const registrations = await this.registrations(this.prisma, visible, tournamentId);
+    const registrations = await this.registrations(db, visible, tournamentId);
     return {
       tournament: { id: tournament.id, name: tournament.name, startDate: tournament.startDate, endDate: tournament.endDate,
         publicAvailable: tournament.isPublished && !tournament.isArchived && tournament.approvalStatus === 'APPROVED' },
