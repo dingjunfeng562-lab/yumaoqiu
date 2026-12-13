@@ -123,9 +123,11 @@ export class CheckInService {
     ]);
     // 已排出场地/时间的淘汰赛即使双方还没定，也要出现在签到看板（显示「选手待定」）；
     // 只有既没对手又没排时间的那种纯空签位不显示，避免几十个空位刷屏。
-    const visible = matches.filter((match) => !(
-      match.eventId && !match.side1Id && !match.side2Id && match.status === 'PENDING' && !match.scheduledAt
-    ));
+    const visible = matches.filter((match) => {
+      // 已取消（双方轮空、上游作废）永不会再打，签到看板不显示，避免堆成“待分配”。
+      if (match.status === "CANCELLED") return false;
+      return !(match.eventId && !match.side1Id && !match.side2Id && match.status === "PENDING" && !match.scheduledAt);
+    });
     const registrations = await this.registrations(this.prisma, visible, tournamentId);
     return {
       tournament: { id: tournament.id, name: tournament.name, startDate: tournament.startDate, endDate: tournament.endDate,

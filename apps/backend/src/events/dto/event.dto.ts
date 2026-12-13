@@ -7,7 +7,7 @@ import { GROUP_COUNT_MAX } from '../../draws/draw-algorithm.service';
  * 支持分阶段规则的键。
  * QF/TOP4/SF/BRONZE/F 是后台单项管理的可见阶段；BEFORE_TOP4 为旧两段配置兼容键。
  */
-export const STAGE_SCORING_KEYS = ['BEFORE_TOP4', 'TOP4', 'QF', 'SF', 'BRONZE', 'F'] as const;
+export const STAGE_SCORING_KEYS = ['GROUP', 'BEFORE_TOP4', 'TOP4', 'QF', 'SF', 'BRONZE', 'F'] as const;
 export type StageScoringKey = (typeof STAGE_SCORING_KEYS)[number];
 
 /**
@@ -40,6 +40,11 @@ export class StageScoringRuleDto {
 }
 
 export class StageScoringRulesDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => StageScoringRuleDto)
+  GROUP?: StageScoringRuleDto;
+
   @IsOptional()
   @ValidateNested()
   @Type(() => StageScoringRuleDto)

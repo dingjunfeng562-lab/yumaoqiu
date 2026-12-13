@@ -339,6 +339,7 @@ export default function TournamentsPage() {
   const [editing, setEditing] = useState<Tournament | null>(null);
   const [form] = Form.useForm<TournamentFormValues>();
   const [submitting, setSubmitting] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [coverFileList, setCoverFileList] = useState<UploadFile[]>([]);
   const [reviewTarget, setReviewTarget] = useState<Tournament | null>(null);
   const [reviewReason, setReviewReason] = useState('');
@@ -424,6 +425,7 @@ export default function TournamentsPage() {
 
   const openCreate = useCallback(() => {
     setEditing(null);
+    setSaveError('');
     setCoverFileList([]);
     form.resetFields();
     form.setFieldsValue({
@@ -462,6 +464,7 @@ export default function TournamentsPage() {
 
   const openEdit = useCallback((tournament: Tournament) => {
     setEditing(tournament);
+    setSaveError('');
     setCoverFileList(
       tournament.coverImageUrl
         ? [
@@ -628,7 +631,7 @@ export default function TournamentsPage() {
       location: values.location?.trim() || undefined,
       showOnHome: isSuperAdmin ? Boolean(values.showOnHome) : undefined,
       status: isSuperAdmin ? values.status : undefined,
-      startDate: values.startDate.startOf('day').toISOString(),
+      startDate: values.startDate.toISOString(),
       endDate: values.endDate.endOf('day').toISOString(),
       description: values.description?.trim() || undefined,
       rules: values.description?.trim() || undefined,
@@ -714,9 +717,8 @@ export default function TournamentsPage() {
     }
   }
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (values: TournamentFormValues) => {
     try {
-      const values = await form.validateFields();
       if (editing) {
         Modal.confirm({
           title: '确认修改赛事配置？',
@@ -731,7 +733,7 @@ export default function TournamentsPage() {
       }
       await submitValues(values);
     } catch (error) {
-      if (error instanceof Error) message.error(error.message);
+      message.error(error instanceof Error ? error.message : '赛事保存失败，请重试');
     }
   };
 
@@ -1215,15 +1217,42 @@ export default function TournamentsPage() {
       <Modal
         title={editing ? '编辑赛事' : '新建赛事'}
         open={modalOpen}
-        onOk={handleSubmit}
+        onOk={() => form.submit()}
         onCancel={() => setModalOpen(false)}
         confirmLoading={submitting}
+        footer={(_, { OkBtn, CancelBtn }) => (
+          <>
+            {saveError && <div role="alert" style={{ color: 'var(--ant-color-error, #b42318)', marginBottom: 8 }}>{saveError}</div>}
+            <CancelBtn /><OkBtn />
+          </>
+        )}
         okText="保存"
         cancelText="取消"
         width={980}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
+        <Form<TournamentFormValues>
+          name="tournament-config"
+          form={form}
+          layout="vertical"
+          style={{ marginTop: 16 }}
+          onFinish={(values) => { setSaveError(''); void handleSubmit(values); }}
+          onValuesChange={() => setSaveError('')}
+          onFinishFailed={({ errorFields }) => {
+            const first = errorFields.find((field) => field.errors.length);
+            if (!first) { setSaveError('表单内容已变化，请重新点击保存。'); return; }
+            const [section, index] = first.name;
+            const prefix = section === 'groups' && typeof index === 'number' ? `组别 ${index + 1}：` : '';
+            setSaveError(`未保存：${prefix}${first.errors[0]}`);
+            if (first.name.length === 1 && (section === 'groups' || section === 'venueNames')) {
+              const anchor = document.getElementById(`tournament-add-${section}`);
+              anchor?.scrollIntoView({ block: 'center' });
+              anchor?.focus({ preventScroll: true });
+            } else {
+              form.scrollToField(first.name, { block: 'center', focus: true });
+            }
+          }}
+        >
           <Card title="基础信息" size="small" style={{ marginBottom: 16 }}>
             <Form.Item name="coverImageUrl" hidden>
               <Input />
@@ -1247,11 +1276,11 @@ export default function TournamentsPage() {
             <Space style={{ display: 'flex' }} align="start">
               <Form.Item
                 name="startDate"
-                label="赛事开始日期"
-                rules={[{ required: true, message: '请选择赛事开始日期' }]}
+                label="比赛开始时间"
+                rules={[{ required: true, message: '请选择比赛开始时间' }]}
                 style={{ flex: 1 }}
               >
-                <DatePicker format="YYYY年MM月DD日" locale={locale.DatePicker} style={{ width: '100%' }} disabledDate={editing ? undefined : disabledPastDate} />
+                <DatePicker showTime format="YYYY年MM月DD日 HH:mm" locale={locale.DatePicker} style={{ width: '100%' }} disabledDate={editing ? undefined : disabledPastDate} />
               </Form.Item>
               <Form.Item
                 name="endDate"
@@ -1422,7 +1451,7 @@ export default function TournamentsPage() {
                     ))}
                   </Spin>
                   <Space wrap style={{ marginBottom: 8 }}>
-                    <Button type="dashed" icon={<PlusOutlined />} disabled={fields.length >= 50} onClick={() => add(newGroupValues(groupRefDate))}>
+                    <Button id="tournament-add-groups" type="dashed" icon={<PlusOutlined />} disabled={fields.length >= 50} onClick={() => add(newGroupValues(groupRefDate))}>
                       添加组别
                     </Button>
                     <Button disabled={fields.length >= 50} onClick={() => add(studentPresetValues())}>添加学生组</Button>
@@ -1464,8 +1493,8 @@ export default function TournamentsPage() {
                   ({ getFieldValue }) => ({
                     validator(_, value: Dayjs) {
                       const competitionStart = getFieldValue('startDate') as Dayjs | undefined;
-                      if (!value || !competitionStart || value.isBefore(competitionStart.startOf('day'))) return Promise.resolve();
-                      return Promise.reject(new Error('报名开始时间必须早于赛事开始日期'));
+                      if (!value || !competitionStart || value.isBefore(competitionStart)) return Promise.resolve();
+                      return Promise.reject(new Error('报名开始时间必须早于比赛开始时间'));
                     },
                   }),
                 ]}
@@ -1485,7 +1514,7 @@ export default function TournamentsPage() {
                       const competitionStart = getFieldValue('startDate');
                       if (!value) return Promise.resolve();
                       if (registerStart && !value.isAfter(registerStart)) return Promise.reject(new Error('报名截止时间必须晚于报名开始时间'));
-                      if (competitionStart && !value.isBefore(competitionStart)) return Promise.reject(new Error('报名截止时间必须早于赛事开始日期'));
+                      if (competitionStart && !value.isBefore(competitionStart)) return Promise.reject(new Error('报名截止时间必须早于比赛开始时间'));
                       return Promise.resolve();
                     },
                   }),
@@ -1532,6 +1561,7 @@ export default function TournamentsPage() {
                     </Space>
                   ))}
                   <Button
+                    id="tournament-add-venueNames"
                     type="dashed"
                     icon={<PlusOutlined />}
                     onClick={() => {

@@ -35,7 +35,7 @@ export function CompetitionRankingsModal({ competition, token, onClose }: {
         setData(result);
         setSelected(result.groups[0]?.id);
         setEntries(result.groups[0]?.entries ?? []);
-        setRankingLimit(result.groups[0]?.rankingLimit ?? null);
+        setRankingLimit(result.groups[0]?.rankingLimit ?? 4);
       })
       .catch((err) => { if (active) setError(err instanceof Error ? err.message : '排名加载失败'); })
       .finally(() => { if (active) setLoading(false); });
@@ -66,7 +66,7 @@ export function CompetitionRankingsModal({ competition, token, onClose }: {
       });
       setData(result);
       setEntries(result.groups.find((item) => item.id === selected)?.entries ?? []);
-      setRankingLimit(result.groups.find((item) => item.id === selected)?.rankingLimit ?? null);
+      setRankingLimit(result.groups.find((item) => item.id === selected)?.rankingLimit ?? 4);
       setDirty(false);
       message.success('最终名次已保存');
     } catch (err) {
@@ -93,14 +93,14 @@ export function CompetitionRankingsModal({ competition, token, onClose }: {
           options={data.groups.map((item) => ({ value: item.id, label: `${item.name}（${item.entries.length} 个参赛方）` }))}
           onChange={(value) => afterDiscard(() => {
             const next = data.groups.find((item) => item.id === value);
-            setSelected(value); setEntries(next?.entries ?? []); setRankingLimit(next?.rankingLimit ?? null);
+            setSelected(value); setEntries(next?.entries ?? []); setRankingLimit(next?.rankingLimit ?? 4);
             setSearch(''); setPage(1); setDirty(false);
           })} />
         <Space wrap>
           <Typography.Text>展示范围</Typography.Text>
           <InputNumber aria-label="取前几名" min={1} max={9999} placeholder="全部名次" value={rankingLimit}
             disabled={saving} style={{ width: 135 }} onChange={(value) => { setRankingLimit(value); setDirty(true); }} />
-          {[3, 6, 8].map((limit) => <Button key={limit} disabled={saving} type={rankingLimit === limit ? 'primary' : 'default'}
+          {[4, 6, 8].map((limit) => <Button key={limit} disabled={saving} type={rankingLimit === limit ? 'primary' : 'default'}
             onClick={() => { setRankingLimit(limit); setDirty(true); }}>前 {limit} 名</Button>)}
           <Button disabled={saving} onClick={() => { setRankingLimit(null); setDirty(true); }}>全部名次</Button>
         </Space>

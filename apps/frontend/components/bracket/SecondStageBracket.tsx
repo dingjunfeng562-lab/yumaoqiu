@@ -134,35 +134,6 @@ export function SecondStageBracket({ data }: { data: SecondStageData }) {
       ) : (
         <div className="space-y-5 bg-[#f7f9fd] px-4 py-4 sm:px-6 sm:py-5">
           <section>
-            <div className="mb-2 flex items-center justify-between gap-3">
-              <h3 className="text-sm font-black text-slate-900">A-H 签位表</h3>
-              <span className="text-xs font-bold text-slate-500">裁判手动指定</span>
-            </div>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              {slots.map((slot) => (
-                <div
-                  key={slot.slot}
-                  className="flex min-h-12 items-center justify-between gap-3 rounded-lg border border-emerald-100 bg-white px-3 py-2 shadow-sm"
-                >
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    <span className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-700 text-xs font-black text-white">
-                      {slot.slot}
-                    </span>
-                    {slot.sourceLabel ? (
-                      <span className="text-xs font-bold text-emerald-700" title={slot.sourceLabel}>
-                        {groupRankLabel(slot.sourceLabel)}
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-right text-sm font-black text-slate-800">
-                    {slot.playerName ?? '待定'}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section>
             <h3 className="mb-2 text-sm font-black text-slate-900">排位赛交叉对阵</h3>
             <SecondStageCrossBracket matches={data.matches ?? []} rankingLimit={rankingLimit} variant="light" />
           </section>

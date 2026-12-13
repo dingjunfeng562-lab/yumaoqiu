@@ -900,9 +900,11 @@ export class PublicService {
           );
           const standings = this.eventStandings(event, registrationMap);
           const completedMatches = event.matches.filter((match) => match.status === MatchStatus.COMPLETED);
-          const rankingLimit = event.secondStage?.rankingLimit == null
-            ? event.rankingLimit
-            : Math.min(event.rankingLimit ?? Infinity, secondStageRankingLimit(event.secondStage));
+          // 名次默认公示前四名；A-H 第二阶段已定前 6/8 名时以赛制范围为准。
+          const stageLimit = event.secondStage ? secondStageRankingLimit(event.secondStage) : null;
+          const rankingLimit = stageLimit == null
+            ? (event.rankingLimit ?? 4)
+            : Math.min(event.rankingLimit ?? Infinity, stageLimit);
 
           return {
             id: event.id,
@@ -1550,6 +1552,7 @@ export class PublicService {
       teamName,
       members,
       seed: registration?.seedRank ?? null,
+      finalRank: registration?.finalRank ?? null,
       isBye: false,
       affiliation: registration ? this.registrationAffiliation(registration) : null,
     };

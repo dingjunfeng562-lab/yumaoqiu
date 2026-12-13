@@ -65,7 +65,7 @@ export default function GroupRegistrationForm({ info, registrationCode, onBack }
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ guestToken?: string | null; registration: { status: string }; message: string } | null>(null);
   const fields = info.groupFields;
-  const maxEvents = info.maxRegistrationEvents ?? 2;
+  const maxEvents = info.maxRegistrationEvents ?? 1;
   const ownIdentity = Form.useWatch('identityNumber', form) ?? '';
   const partnerValues = Form.useWatch('partners', form) as Values['partners'];
   const ownGender = Form.useWatch('gender', form);

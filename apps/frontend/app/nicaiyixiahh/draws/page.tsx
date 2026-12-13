@@ -114,6 +114,7 @@ interface EventItem {
   drawLocked: boolean;
   drawPublished: boolean;
   drawGeneratedAt?: string | null;
+  rankingLimit?: number | null;
 }
 
 /** 选择框里的单项名：混编主项目用混编名，其它「组别 · 项目」。 */
@@ -756,6 +757,8 @@ export default function DrawsPage() {
   const [secondStageForm] = Form.useForm();
   const draftRankingLimit = Form.useWatch<number>('rankingLimit', secondStageForm);
   const [confirmingSecondStage, setConfirmingSecondStage] = useState(false);
+  const [finalRanksOpen, setFinalRanksOpen] = useState(false);
+  const [finalRanksLimit, setFinalRanksLimit] = useState(4);
   const [teamCompetitions, setTeamCompetitions] = useState<TeamCompetitionOption[]>([]);
   const [selectedTeamCompetitionId, setSelectedTeamCompetitionId] = useState('');
   const [teamCompetitionTeams, setTeamCompetitionTeams] = useState<TeamCompetitionTeam[]>([]);
@@ -1102,6 +1105,26 @@ export default function DrawsPage() {
     }
   }
 
+  // 按签表排定最终名次：可自定义取到第几名，默认前四；季军赛未打时两名半决赛负者并列第三。
+  async function handleFinalRanks(limit: number) {
+    if (!token || !selectedEventId) return;
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ limit: number; rows: Array<{ rank: number; name: string }> }>(
+        `/events/${selectedEventId}/final-ranks`,
+        { method: "POST", token, body: JSON.stringify({ limit }) },
+      );
+      const preview = res.rows.slice(0, 8).map((row) => `第${row.rank}名 ${row.name}`).join("，");
+      message.success(`已排定前 ${res.limit} 名（${res.rows.length} 人）：${preview}`);
+      setFinalRanksOpen(false);
+      await refreshDraw();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "排定名次失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleClearAllDraws() {
     if (!token || !selectedTournamentId) return;
     setLoading(true);
@@ -1403,6 +1426,17 @@ export default function DrawsPage() {
           {bracket?.currentDraw && selectedEvent?.format === "SINGLE_ELIMINATION" ? (
             <Button icon={<BranchesOutlined />} onClick={() => void handleLowerPlayoff()}>
               生成 5-8 名赛
+            </Button>
+          ) : null}
+          {bracket?.currentDraw && selectedEvent
+            && ["SINGLE_ELIMINATION", "GROUP_PLUS_KNOCKOUT_STD", "SINGLE_ELIMINATION_PLUS_GROUP_RANKING"].includes(selectedEvent.format) ? (
+            <Button
+              icon={<TrophyOutlined />}
+              onClick={() => { setFinalRanksLimit(selectedEvent?.rankingLimit ?? 4); setFinalRanksOpen(true); }}
+              disabled={!selectedEventId}
+              title="按已打完的签表排定名次：默认前四名，也可自定义取第 6、7、8 名"
+            >
+              排定名次
             </Button>
           ) : null}
         </Space>
@@ -1917,6 +1951,45 @@ export default function DrawsPage() {
             }
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title="排定最终名次"
+        open={finalRanksOpen}
+        onOk={() => void handleFinalRanks(finalRanksLimit)}
+        confirmLoading={loading}
+        onCancel={() => setFinalRanksOpen(false)}
+        okText="排定名次"
+        cancelText="取消"
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="按已打完的签表生成具体名次"
+          description="决赛打完即可排冠亚军和并列季军；第 5 名及以后需先打完对应的名次赛。只填 2 就只排前两名，其余不排。可填 1–9999，实际按本项能决出的名次为准（同轮出局并列，如八人签表打满名次赛可排到第 8 名）。"
+        />
+        <Space wrap>
+          <span>取前</span>
+          <InputNumber
+            min={1}
+            max={9999}
+            precision={0}
+            value={finalRanksLimit}
+            onChange={(value) => setFinalRanksLimit(value ?? 4)}
+            style={{ width: 110 }}
+          />
+          <span>名</span>
+          {[4, 6, 8].map((limit) => (
+            <Button
+              key={limit}
+              type={finalRanksLimit === limit ? "primary" : "default"}
+              onClick={() => setFinalRanksLimit(limit)}
+            >
+              前 {limit} 名
+            </Button>
+          ))}
+        </Space>
       </Modal>
 
       <Modal

@@ -3372,7 +3372,8 @@ export class ScoringService {
    * 标准小组循环+淘汰(GROUP_PLUS_KNOCKOUT_STD)专用：小组赛(roundNo=0)全部完赛后，
    * 按《羽毛球竞赛规则2023》官方名次规则取各组前 N 名；出线超过 8 人时按 placeGroupQualifiers
    * 编入单淘汰签表并落库（轮空优先给小组第 1 名，同组第 1、2 名分在上下半区，与对阵骨架同一排法）；
-   * 之后的晋级推进沿用 advanceSingleEliminationWinner。出线不超过 8 人走抽签编排页的 A-H 第二阶段。
+   * 之后的晋级推进沿用 advanceSingleEliminationWinner。出线不超过 8 人走抽签编排页的 A-H 第二阶段；
+   * 例外：每组只出 1 人（qualifiersPerGroup ≤ 1）没有交叉可言，出线 2 人起就直接生成单淘汰。
    * 幂等：已存在淘汰赛场次(roundNo>=1)时直接返回，避免重复生成。
    */
   private async fillGroupKnockoutIfReady(
@@ -3385,6 +3386,9 @@ export class ScoringService {
       select: { format: true, qualifiersPerGroup: true },
     });
     if (event?.format !== Format.GROUP_PLUS_KNOCKOUT_STD) return;
+    // 已经用 A-H 第二阶段编排过的项目不要另建一套单淘汰，避免两套对阵并存。
+    const hasSecondStage = await tx.secondStage.findUnique({ where: { eventId }, select: { id: true } });
+    if (hasSecondStage) return;
 
     const existingKnockout = await tx.match.findMany({ where: { eventId, roundNo: { gte: 1 } } });
     // 清空成绩后保留空的淘汰赛骨架。等小组赛重新打完后，
@@ -3411,7 +3415,9 @@ export class ScoringService {
         .map((entrantId, index) => ({ group, rank: index + 1, entrant: entrantId })),
     );
     if (qualifiers.length < 2) return;
-    if (qualifiers.length <= 8) return;
+    // 每组只出 1 人时没有 A1-B2 这类交叉，出线人数 ≤ 8 也直接按种子生成单淘汰：
+    // 轮空优先给小组第 1，4 人以上才有季军赛，3 人时季军由半决赛负方决定。
+    if (qualifiers.length <= 8 && qualifiersPerGroup > 1) return;
 
     const slots = placeGroupQualifiers(groupCodes, qualifiers);
     const drafts = this.buildEliminationDrafts(slots);
@@ -3970,7 +3976,7 @@ export class ScoringService {
     roundNo?: number | null;
     matchNo?: number | null;
   }) {
-    const keys: string[] = [];
+    const keys: string[] = match.roundNo === 0 ? ['GROUP'] : [];
     const exactStage = this.exactScoringStageKey(match);
     if (exactStage) keys.push(exactStage);
     if (exactStage && ['SF', 'BRONZE', 'F'].includes(exactStage)) keys.push('TOP4');

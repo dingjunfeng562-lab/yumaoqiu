@@ -1,9 +1,9 @@
 'use client';
 
 import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import { SecondStageBracket, type SecondStageData } from './SecondStageBracket';
+import type { SecondStageData } from './SecondStageBracket';
 import { finalStage, orderFinalPair, roundTitle } from '@/lib/match-display';
-import { compactGroupRankLabel, groupRankLabel } from '@/lib/second-stage-ranking';
+import { groupRankLabel, includesSecondStageMatch, secondStageRankingLimit } from '@/lib/second-stage-ranking';
 
 // ─────────────────────────────────────────────────────────────────────
 // Types — kept compatible with previous callers
@@ -103,6 +103,21 @@ export type KnockoutBracketData = {
   matches: BracketMatch[];
   knockoutSkeleton?: KnockoutSkeleton | null;
   secondStage?: SecondStageData | null;
+  treePlacements?: PlacementMatch[];
+};
+
+type PlacementMatch = {
+  id: string;
+  label: string;
+  order: number;
+  ranks?: [number, number?];
+  sides: [string, string];
+  winnerSide?: number | null;
+  status: string;
+  score?: string | null;
+  scheduledAt?: string | null;
+  venueName?: string | null;
+  onOpen?: () => void;
 };
 
 type LayoutMatch = BracketMatch & {
@@ -181,6 +196,59 @@ function normalizeStatus(status: BracketStatus): 'PENDING' | 'LIVE' | 'COMPLETED
 
 function statusText(status: BracketStatus) {
   return STATUS_LABELS[String(status)] ?? STATUS_LABELS[normalizeStatus(status)] ?? '待开始';
+}
+
+function placementHeading(match: Pick<BracketMatch, 'roundNo' | 'roundLabel' | 'matchNo'>): Pick<PlacementMatch, 'label' | 'order' | 'ranks'> | null {
+  const label = match.roundLabel?.replace(/\s/g, '') ?? '';
+  if (/^(?:BRONZE|季军赛|三四名决赛|3[-~–—至]4名(?:决赛|名次赛))$/.test(label)) {
+    return { label: '3~4 名决赛', order: 0, ranks: [3, 4] };
+  }
+  if (match.roundNo === 91 || /^(?:五六名决赛|七八名决赛|(?:5[-~–—至]6|7[-~–—至]8)名(?:决赛|名次赛))$/.test(label)) {
+    const seventh = match.roundNo === 91 ? match.matchNo === 2 : /七八|^7/.test(label);
+    return seventh
+      ? { label: '7~8 名决赛', order: 30, ranks: [7, 8] }
+      : { label: '5~6 名决赛', order: 20, ranks: [5, 6] };
+  }
+  return null;
+}
+
+function placementSources(order: number): [string, string] {
+  if (order === 0) return ['半决赛第 1 场负者', '半决赛第 2 场负者'];
+  const outcome = order === 20 ? '胜者' : '负者';
+  return [`排位赛第 1 场${outcome}`, `排位赛第 2 场${outcome}`];
+}
+
+function limitPlacementRanks(heading: Pick<PlacementMatch, 'label' | 'order' | 'ranks'>, limit: number) {
+  if (heading.ranks && heading.ranks[1] !== undefined && heading.ranks[1] > limit) {
+    return { ...heading, label: `第 ${heading.ranks[0]} 名决赛`, ranks: [heading.ranks[0]] as [number] };
+  }
+  return heading;
+}
+
+function formalStagePlacements(stage: SecondStageData): PlacementMatch[] {
+  const limit = secondStageRankingLimit(stage);
+  return (stage.matches ?? []).flatMap((match) => {
+    const no = match.matchNo;
+    if ((no !== 8 && no !== 11 && no !== 12) || !includesSecondStageMatch(no, limit)) return [];
+    const slot = placementHeading({
+      roundNo: no === 8 ? 102 : 91,
+      matchNo: no === 8 ? 2 : no - 10,
+      roundLabel: no === 8 ? '季军赛' : undefined,
+    });
+    if (!slot) return [];
+    const status = match.status === 'FINISHED' ? 'COMPLETED' : match.status ?? 'PENDING';
+    const hasBoth = Boolean(match.player1Id && match.player2Id);
+    if (!hasBoth && (status === 'COMPLETED' || status === 'CANCELLED')) return [];
+    const fallback = placementSources(slot.order);
+    return [{
+      ...limitPlacementRanks(slot, limit),
+      id: match.id ?? `second-stage-placement-${no}`,
+      sides: [match.player1Id && match.player1Name ? match.player1Name : match.source1 || fallback[0], match.player2Id && match.player2Name ? match.player2Name : match.source2 || fallback[1]] as [string, string],
+      winnerSide: match.winnerSide,
+      status,
+      score: match.score,
+    }];
+  });
 }
 
 function formatTime(value?: string | null) {
@@ -354,7 +422,7 @@ function KnockoutBracketView({
   );
   // 90/91 等排位赛轮次编码不是淘汰树深度，必须排除，否则 2**90 会撑爆数组长度。
   const treeInputMatches = useMemo(
-    () => bracketInputMatches.filter((match) => Number.isInteger(match.roundNo) && match.roundNo > 0 && match.roundNo < 90),
+    () => bracketInputMatches.filter((match) => Number.isInteger(match.roundNo) && match.roundNo > 0 && match.roundNo < 90 && !placementHeading(match)),
     [bracketInputMatches],
   );
   const hasGroupStageMatches = groupStageInputMatches.length > 0;
@@ -374,8 +442,50 @@ function KnockoutBracketView({
 
   // 第二阶段对阵骨架：小组赛出线前（尚无真实淘汰赛场次）按预排骨架渲染一棵独立对阵树，
   // 签位为「X组第N名」占位。作为独立卡片渲染，与小组赛名次解析互不干扰。
+  // 第二阶段已确认或已有正式淘汰赛场次时，以正式签表为准，不再显示出线前预排骨架。
+  // 第二阶段已确认后，把真实姓名写进“出线前预排”卡片，避免与下方签位表不一致。
+  const stageSlotNames = (() => {
+    const stage = (data as unknown as { secondStage?: { slots?: Array<{ slot?: string | null; playerName?: string | null }> } | null }).secondStage;
+    const map: Record<string, string> = {};
+    for (const slot of stage?.slots ?? []) {
+      const code = String(slot.slot ?? "").toUpperCase();
+      if (code && slot.playerName) map[code] = slot.playerName;
+    }
+    return map;
+  })();
+  const SLOT_ORDER = ["A", "B", "C", "D", "E", "F", "G", "H"];
+  const stagePlacements = useMemo(() => {
+    const stage = data.secondStage;
+    const status = stage?.secondStageStatus ?? stage?.status;
+    return stage && (status === 'CONFIRMED' || status === 'FINISHED') ? formalStagePlacements(stage) : [];
+  }, [data.secondStage]);
+  const hasFormalStage = ['CONFIRMED', 'FINISHED'].includes(data.secondStage?.secondStageStatus ?? data.secondStage?.status ?? '');
+  const formalMain = hasFormalStage ? (data.secondStage?.matches ?? []).filter((m) => m.matchNo >= 1 && m.matchNo <= 7) : [];
+  const formalOpening = new Map(formalMain.filter((m) => m.matchNo <= 4).map((m) => [m.matchNo, m]));
   const skeletonData: KnockoutBracketData | null =
-    data.knockoutSkeleton && !hasBracketMatches && data.knockoutSkeleton.matches.length
+    formalOpening.size && formalMain.some((m) => m.matchNo === 7)
+      ? {
+          id: `${data.id}-second-stage`,
+          title: `${data.groupLabel ?? data.title} · 第二阶段淘汰赛`,
+          participants: Array.from({ length: 8 }, (_, index) => {
+            const opening = formalOpening.get(Math.floor(index / 2) + 1);
+            const id = index % 2 === 0 ? opening?.player1Id : opening?.player2Id;
+            const name = index % 2 === 0 ? opening?.player1Name : opening?.player2Name;
+            return { id: id ?? `bye-stage-${index}`, position: index + 1, name: id ? name || '待定' : '轮空', isBye: !id };
+          }),
+          matches: formalMain.map((match) => ({
+            id: match.id ?? `second-stage-${match.matchNo}`,
+            roundNo: match.matchNo <= 4 ? 1 : match.matchNo <= 6 ? 2 : 3,
+            roundLabel: match.matchNo <= 4 ? '1/4 决赛' : match.matchNo <= 6 ? '半决赛' : '决赛',
+            matchNo: match.matchNo <= 4 ? match.matchNo : match.matchNo <= 6 ? match.matchNo - 4 : 1,
+            side1Id: match.player1Id, side2Id: match.player2Id,
+            winnerId: match.winnerId, winnerSide: match.winnerSide,
+            status: match.status === 'FINISHED' ? 'COMPLETED' : match.status ?? 'PENDING',
+            score: match.score, gamesText: match.score,
+          })),
+          treePlacements: stagePlacements,
+        }
+      : data.knockoutSkeleton && data.knockoutSkeleton.matches.length
       ? {
           id: `${data.id}-skeleton`,
           title: `${data.groupLabel ?? '第二阶段'}对阵（出线前预排）`,
@@ -383,9 +493,10 @@ function KnockoutBracketView({
           participants: data.knockoutSkeleton.participants.map((p) => ({
             id: p.id,
             position: p.position,
-            name: groupRankLabel(p.name),
+            name: stageSlotNames[SLOT_ORDER[p.position - 1] ?? ""] ?? groupRankLabel(p.name),
             isBye: p.isBye,
           })),
+          treePlacements: hasFormalStage && !canShowTree ? stagePlacements : undefined,
           matches: data.knockoutSkeleton.matches
             .filter((m) => m.round !== 'BRONZE')
             .map((m) => ({
@@ -566,6 +677,23 @@ function KnockoutBracketView({
     if (match.winnerSide === 1 || match.winnerSide === 2) return sideFor(match, match.winnerSide);
     return null;
   }
+
+  const treePlacements = [
+    ...(data.treePlacements ?? []),
+    ...matches.flatMap((match): PlacementMatch[] => {
+      const heading = placementHeading(match);
+      if (!heading) return [];
+      const status = normalizeStatus(match.status);
+      const entrants = [sideFor(match, 1), sideFor(match, 2)];
+      if (entrants.some((side) => side?.isBye)) return [];
+      if (status !== 'PENDING' && status !== 'LIVE' && entrants.some((side) => !side)) return [];
+      const [source1, source2] = placementSources(heading.order);
+      const score = match.gamesText && match.gamesText !== '-' ? match.gamesText : status === 'LIVE' ? match.score : null;
+      return [{ ...heading, id: match.id, sides: [entrants[0]?.name ?? source1, entrants[1]?.name ?? source2],
+        winnerSide: match.winnerSide, status, score, venueName: match.venueName,
+        scheduledAt: match.scheduledAt, onOpen: () => setSelectedMatch(match) }];
+    }),
+  ].sort((a, b) => a.order - b.order);
 
   // ── Position helpers (tree view)
   // Column 0 = participants column, columns 1..roundCount = winner-card columns.
@@ -758,7 +886,8 @@ function KnockoutBracketView({
           totalH={totalH}
           roundCount={roundCount}
           bracketSize={bracketSize}
-          matches={matches.filter((match) => match.roundNo <= roundCount)}
+          matches={matches.filter((match) => match.roundNo <= roundCount && !placementHeading(match))}
+          placements={treePlacements}
           matchByKey={matchByKey}
           searchIds={searchIds}
           colStride={colStride}
@@ -810,7 +939,7 @@ function KnockoutBracketView({
       ) : null}
     </section>
     {open && skeletonData ? <KnockoutBracket data={skeletonData} defaultOpen /> : null}
-    {open && data.secondStage ? <SecondStageBracket data={data.secondStage} /> : null}
+    {/* 第二阶段卡片前台不展示（含 A-H 签位、交叉对阵、最终排名），仅后台可见 */}
     </div>
   );
 }
@@ -825,6 +954,7 @@ function TreeView({
   roundCount,
   bracketSize,
   matches,
+  placements,
   matchByKey,
   searchIds,
   colStride,
@@ -850,6 +980,7 @@ function TreeView({
   roundCount: number;
   bracketSize: number;
   matches: LayoutMatch[];
+  placements: PlacementMatch[];
   matchByKey: Map<string, LayoutMatch>;
   colStride: number;
   xForCol: (c: number) => number;
@@ -873,6 +1004,33 @@ function TreeView({
   // Columns: 1 (participants) + roundCount (winner cols). The FINAL winner card
   // is itself the champion card — no extra column after it.
   const boardW = roundCount * colStride + CHAMPION_WIDTH + BOARD_PADDING;
+  const placementsByColumn = new Map<number, PlacementMatch[]>();
+  for (const placement of placements) {
+    const roundsBack = placement.order === 30 ? 2 : placement.order === 20 ? 1 : 0;
+    const column = Math.max(1, roundCount - roundsBack);
+    const group = placementsByColumn.get(column) ?? [];
+    group.push(placement);
+    placementsByColumn.set(column, group);
+  }
+  const placementTop = (column: number) => {
+    const lastIndex = bracketSize / 2 ** column - 1;
+    const bottomOffset = column === roundCount ? (CARD_HEIGHT + CHAMPION_HEIGHT) / 2 : CARD_HEIGHT;
+    return yForMatch(column, lastIndex) + bottomOffset + BOARD_PADDING + 12;
+  };
+  const placementRef = useRef<HTMLElement>(null);
+  const [placementBottom, setPlacementBottom] = useState(0);
+  const placementColumns = [...placementsByColumn.keys()].join(',');
+  useEffect(() => {
+    const element = placementRef.current;
+    if (!element) return;
+    const columns = [...element.children].filter((child): child is HTMLElement => child instanceof HTMLElement);
+    const measure = () => setPlacementBottom(Math.max(0, ...columns.map((child) => child.offsetTop + child.offsetHeight)));
+    measure();
+    const observer = new ResizeObserver(measure);
+    columns.forEach((child) => observer.observe(child));
+    return () => observer.disconnect();
+  }, [placementColumns, roundCount]);
+  const boardH = placements.length ? Math.max(totalH, placementBottom) : totalH;
 
   // Build SVG connectors:
   //   Round 1: pair of slots -> winner card (column 1)
@@ -961,14 +1119,14 @@ function TreeView({
       <div
         style={{
           width: (boardW + BOARD_PADDING * 2) * zoom,
-          height: (totalH + BOARD_PADDING * 2) * zoom,
+          height: (boardH + BOARD_PADDING * 2) * zoom,
         }}
       >
       <div
         className="relative origin-top-left"
         style={{
           width: boardW,
-          height: totalH,
+          height: boardH,
           padding: BOARD_PADDING,
           transform: `scale(${zoom})`,
         }}
@@ -1111,9 +1269,70 @@ function TreeView({
             </div>
           );
         })}
+        {placements.length ? (
+          <section ref={placementRef} aria-label="名次赛" className="pointer-events-none absolute inset-0">
+            {[...placementsByColumn].map(([column, group]) => (
+              <div
+                key={column}
+                className="pointer-events-auto absolute flex flex-col gap-3"
+                style={{
+                  left: xForRound(column) + BOARD_PADDING,
+                  top: placementTop(column),
+                  width: column === roundCount ? CHAMPION_WIDTH : CARD_WIDTH,
+                }}
+              >
+                {group.map((match) => <TreePlacementCard key={match.id} match={match} />)}
+              </div>
+            ))}
+          </section>
+        ) : null}
       </div>
       </div>
     </div>
+  );
+}
+
+function TreePlacementCard({ match }: { match: PlacementMatch }) {
+  const status = normalizeStatus(match.status);
+  const winnerSide = status === 'COMPLETED' ? match.winnerSide : null;
+  const time = formatTime(match.scheduledAt);
+  const content = (
+    <>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+        <h3 className="text-sm font-bold text-slate-900">{match.label}</h3>
+        <span className="text-xs text-slate-600">{statusText(status)}</span>
+      </div>
+      <ul className="mt-2 space-y-1 border-t border-slate-100 pt-2">
+        {match.sides.map((name, index) => (
+          <li key={index} className="flex items-baseline justify-between gap-2 text-xs">
+            <span className="min-w-0 break-words text-slate-800">{name}</span>
+            {match.ranks && (winnerSide === 1 || winnerSide === 2) && match.ranks[winnerSide === index + 1 ? 0 : 1] != null ? (
+              <span className="shrink-0 font-semibold text-slate-700">第 {match.ranks[winnerSide === index + 1 ? 0 : 1]} 名</span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {match.ranks ? (
+        <p className="mt-2 text-xs text-slate-600">
+          胜者第 {match.ranks[0]} 名{match.ranks[1] != null ? ` · 负者第 ${match.ranks[1]} 名` : ''}
+        </p>
+      ) : null}
+      {match.score && match.score !== '-' ? <p className="mt-1 text-xs tabular-nums text-slate-700">{match.score}</p> : null}
+      {time || match.venueName ? <p className="mt-1 text-xs text-slate-600">{[time, match.venueName].filter(Boolean).join(' · ')}</p> : null}
+    </>
+  );
+  return (
+    <article className="relative w-full rounded-lg border border-slate-200 bg-white p-3 text-left shadow-sm">
+      {content}
+      {match.onOpen ? (
+        <button
+          type="button"
+          aria-label={`查看${match.label}详情`}
+          onClick={match.onOpen}
+          className="absolute inset-0 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600"
+        />
+      ) : null}
+    </article>
   );
 }
 

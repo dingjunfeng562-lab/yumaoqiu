@@ -321,6 +321,13 @@ export class DrawsController {
     return this.drawsService.createLowerPlayoff(eventId);
   }
 
+  // 抽签编排页：按已打完的签表直接排定最终名次（默认前四名）。
+  @Roles(Role.ADMIN, Role.ROOT)
+  @Post('events/:eventId/final-ranks')
+  applyFinalRanks(@Param('eventId') eventId: string, @Body() dto: { limit?: number }) {
+    return this.drawsService.applyEventFinalRanks(eventId, dto?.limit);
+  }
+
   @Roles(Role.ADMIN, Role.ROOT, Role.REFEREE)
   @Get('events/:eventId/second-stage')
   getSecondStage(@Param('eventId') eventId: string) {

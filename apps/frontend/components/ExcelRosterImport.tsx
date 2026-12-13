@@ -36,8 +36,7 @@ type ParseResult = {
   messages: string[];
 };
 
-const SCHOOL_TEMPLATE_URL = '/templates/yudongyun-roster-import-school.xls';
-const SOCIAL_TEMPLATE_URL = '/templates/yudongyun-roster-import-social.xls';
+const TEMPLATE_URL = '/templates/yudongyun-roster-import-simple.xlsx';
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 const BATCH_LIMIT = 500;
 
@@ -300,18 +299,7 @@ export default function ExcelRosterImportModal({
     await onImported();
   }
 
-  // 项目属于组别时，学号、身份证号等按组别「报名字段」检查（与服务端一致）。
-  const groupedEvents = events.filter((event) => event.groupFields);
-  const idRequiredGroups = [...new Set(groupedEvents
-    .filter((event) => event.groupFields?.identityNumber === 'required')
-    .map((event) => event.groupLabel || event.label))];
-  const idColumnText = groupedEvents.some((event) => event.groupFields?.identityNumber !== 'hidden')
-    ? `需要身份证号时，在表格里加一列「身份证号」，并把这一列设成文本格式${idRequiredGroups.length ? `（${idRequiredGroups.join('、')}要求必填）` : ''}`
-    : '';
-  const tournamentRuleText = `本赛事学生组：学号${fieldRules.SCHOOL.studentId === 'required' ? '必填' : fieldRules.SCHOOL.studentId === 'optional' ? '选填' : '不收集'}、学院${fieldRules.SCHOOL.college === 'required' ? '必填' : fieldRules.SCHOOL.college === 'optional' ? '选填' : '不收集'}、年级专业${fieldRules.SCHOOL.majorGrade === 'required' ? '必填' : fieldRules.SCHOOL.majorGrade === 'optional' ? '选填' : '不收集'}`;
-  const fieldRuleText = groupedEvents.length
-    ? `学号、学院、身份证号等按各组别的「报名字段」检查，没填或有误的只标黄提醒、照常导入${idColumnText ? `；${idColumnText}` : ''}`
-    : tournamentRuleText;
+  const fieldRuleText = '学号、学院、身份证号等资料不在这张表里填写，需要的话在导入后到选手资料里补充';
 
   return (
     <Modal
@@ -339,17 +327,12 @@ export default function ExcelRosterImportModal({
         <Alert
           type="info"
           showIcon
-          title="上传学生模板或第三方模板均可，系统会按表头自动识别组别、项目列和双打配对"
-          description={`支持 .xls / .xlsx。学生模板 9 列（含学号/学院/年级专业），第三方模板 6 列；示例行会自动跳过；双打把两人的「单位」单元格合并表示一对。${fieldRuleText}。`}
+          title="模板只有四列：单位、姓名、性别、项目"
+          description={`支持 .xls / .xlsx。双打连续两行填写，单位和项目相同；单打一行一人。一个文件可填多个项目，联系方式不必填写。${fieldRuleText}。`}
           action={
-            <Space>
-              <Button size="small" icon={<DownloadOutlined />} href={SCHOOL_TEMPLATE_URL} download="羽动云赛报名批量导入学生模板.xls">
-                学生模板
-              </Button>
-              <Button size="small" icon={<DownloadOutlined />} href={SOCIAL_TEMPLATE_URL} download="羽动云赛报名批量导入第三方模板.xls">
-                第三方模板
-              </Button>
-            </Space>
+            <Button size="small" icon={<DownloadOutlined />} href={TEMPLATE_URL} download="羽动云赛报名批量导入模板.xlsx">
+              下载模板
+            </Button>
           }
         />
         <Upload.Dragger

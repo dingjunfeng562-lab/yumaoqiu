@@ -29,6 +29,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { groupCodeFor, groupCodeSortValue } from '../common/group-code';
 import { unpaidEventEntrants, unpaidMessage } from '../payments/payment-rules';
 import { assertNotMixMember, hostDisplayLabel, mixEventIds } from '../common/event-mix';
+import { knockoutPlacements } from '../common/knockout-placement';
 import { DrawAlgorithmService, GroupPlan } from './draw-algorithm.service';
 import { DrawLogService } from './draw-log.service';
 import {
@@ -2180,8 +2181,11 @@ export class DrawsService {
         approvedCount,
       );
       if (autoKnockoutTotal !== null) {
+        const singleWinner = (event.qualifiersPerGroup ?? 2) <= 1;
         throw new BadRequestException(
-          `本项目小组赛出线 ${autoKnockoutTotal} 人，超过 A-H 的 8 个签位：小组赛全部结束后系统会自动生成淘汰赛，不使用 A-H 第二阶段`,
+          singleWinner
+            ? `本项目每组只出线 1 人（共 ${autoKnockoutTotal} 人）：小组赛全部结束后系统会自动生成淘汰赛并决出冠亚季军，不使用 A-H 签位`
+            : `本项目小组赛出线 ${autoKnockoutTotal} 人，超过 A-H 的 8 个签位：小组赛全部结束后系统会自动生成淘汰赛，不使用 A-H 第二阶段`,
         );
       }
     }
@@ -2930,6 +2934,8 @@ export class DrawsService {
         approvedCount,
       )?.qualifiersTotal,
     );
+    // 每组只出 1 人（没有 A2/B2 可交叉）时不用 A-H，出线 ≥ 2 人即自动生成单淘汰。
+    if ((event.qualifiersPerGroup ?? 2) <= 1) return total >= 2 ? total : null;
     return total > SECOND_STAGE_SLOTS.length ? total : null;
   }
 
@@ -2956,15 +2962,64 @@ export class DrawsService {
       }));
   }
 
+  /**
+   * A-H 签位落位计划：偶数个组两两交叉（A1-B2 / A2-B1），
+   * 奇数个组时最后一组没有配对组，隔位放置并把空位留作轮空，
+   * 保证同组两队不会在首轮相遇（最早只能在决赛碰面）。
+   */
+  private standardSecondStageSlotPlan(
+    groups: string[],
+    qualifiersPerGroup: number,
+  ): Array<{ group: string; rank: number } | null> {
+    const q = Math.max(1, qualifiersPerGroup || 2);
+    const plan: Array<{ group: string; rank: number } | null> = [];
+    for (let index = 0; index < groups.length; index += 2) {
+      const groupA = groups[index];
+      const groupB = groups[index + 1];
+      if (groupB) {
+        plan.push(
+          { group: groupA, rank: 1 },
+          { group: groupB, rank: 2 },
+          { group: groupA, rank: 2 },
+          { group: groupB, rank: 1 },
+        );
+        for (let rank = 3; rank <= q; rank += 1) {
+          plan.push({ group: groupA, rank }, { group: groupB, rank });
+        }
+      } else {
+        for (let rank = 1; rank <= q; rank += 1) {
+          plan.push({ group: groupA, rank });
+          if (rank < q) plan.push(null);
+        }
+      }
+    }
+    return plan.slice(0, SECOND_STAGE_SLOTS.length);
+  }
+
   private buildStandardSecondStageDefaultAssignments(
     entrants: StandardSecondStageEntrant[],
     qualifiersPerGroup: number,
   ): Array<{ slot: SecondStageSlotCode; entrantId: string }> {
-    const ordered = this.orderStandardSecondStageEntrants(entrants, qualifiersPerGroup);
-    return ordered.map((entrant, index) => ({
-      slot: SECOND_STAGE_SLOTS[index],
-      entrantId: entrant.id,
-    }));
+    const q = Math.max(1, qualifiersPerGroup || 2);
+    if (q <= 1) {
+      const ordered = this.orderStandardSecondStageEntrants(entrants, qualifiersPerGroup);
+      return ordered.map((entrant, index) => ({
+        slot: SECOND_STAGE_SLOTS[index],
+        entrantId: entrant.id,
+      }));
+    }
+    const groups = [...new Set(entrants.map((entrant) => entrant.group))].sort((a, b) =>
+      this.groupNameCompare(a, b),
+    );
+    const byGroupRank = new Map<string, string>();
+    for (const entrant of entrants) byGroupRank.set(`${entrant.group}#${entrant.rank}`, entrant.id);
+    const assignments: Array<{ slot: SecondStageSlotCode; entrantId: string }> = [];
+    this.standardSecondStageSlotPlan(groups, q).forEach((cell, index) => {
+      if (!cell) return;
+      const entrantId = byGroupRank.get(`${cell.group}#${cell.rank}`);
+      if (entrantId) assignments.push({ slot: SECOND_STAGE_SLOTS[index], entrantId });
+    });
+    return assignments;
   }
 
   /**
@@ -2987,23 +3042,9 @@ export class DrawsService {
     );
     if (!codes.length) return labels;
 
-    const ordered: string[] = [];
-    const label = (group: string, rank: number) => `${group}组第${rank}名`;
-    for (let index = 0; index < codes.length; index += 2) {
-      const groupA = codes[index];
-      const groupB = codes[index + 1];
-      if (groupB) {
-        ordered.push(label(groupA, 1), label(groupB, 2), label(groupA, 2), label(groupB, 1));
-        for (let rank = 3; rank <= q; rank += 1) {
-          ordered.push(label(groupA, rank), label(groupB, rank));
-        }
-      } else {
-        for (let rank = 1; rank <= q; rank += 1) ordered.push(label(groupA, rank));
-      }
-    }
-
-    ordered.slice(0, SECOND_STAGE_SLOTS.length).forEach((text, index) => {
-      labels.set(SECOND_STAGE_SLOTS[index], text);
+    this.standardSecondStageSlotPlan(codes, q).forEach((cell, index) => {
+      if (!cell) return;
+      labels.set(SECOND_STAGE_SLOTS[index], `${cell.group}组第${cell.rank}名`);
     });
     return labels;
   }
@@ -3357,6 +3398,120 @@ export class DrawsService {
       isBye: slot.isBye,
       sourceType: slot.sourceType,
       groupRankCode: slot.groupRankCode,
+    };
+  }
+  // ─────────────────────────────────────────────────────────────
+  // 最终名次：按已打完的签表直接排定并保存
+  //
+  // 后台在抽签编排页点「排定前四名」即可：单淘汰/小组+淘汰只要决赛分出胜负，
+  // 冠亚军立刻确定；季军赛未打时两名半决赛负者并列第三，打完后再细分 3、4 名。
+  // A-H 第二阶段则以第二阶段已产生的名次为准。
+  // ─────────────────────────────────────────────────────────────
+  async applyEventFinalRanks(eventId: string, limit?: number) {
+    const event = await this.ensureDrawEvent(eventId);
+    const requested = limit ?? event.rankingLimit ?? 4;
+    if (!Number.isInteger(requested) || requested < 1 || requested > 9999) {
+      throw new BadRequestException('名次范围必须是 1 至 9999 的整数');
+    }
+
+    const stage = await this.prisma.secondStage.findUnique({
+      where: { eventId },
+      select: {
+        status: true,
+        rankingLimit: true,
+        rankingMode: true,
+        rankings: { orderBy: { rank: 'asc' }, select: { rank: true, entrantId: true } },
+      },
+    });
+
+    let ranks: Array<{ entrantId: string; rank: number }>;
+    if (stage) {
+      if (stage.status !== SecondStageStatus.FINISHED) {
+        throw new BadRequestException('第二阶段尚未打完，暂不能排定最终名次');
+      }
+      const stageLimit = Math.min(
+        requested,
+        stage.rankingLimit ?? (stage.rankingMode === SecondStageRankingMode.TOP_6 ? 6 : 8),
+      );
+      ranks = [];
+      for (const row of stage.rankings) {
+        if (!row.entrantId || row.rank > stageLimit) continue;
+        ranks.push({ entrantId: row.entrantId, rank: row.rank });
+      }
+    } else {
+      const matches = await this.prisma.match.findMany({
+        where: { eventId, roundNo: { gte: 1, lt: 100 } },
+        select: { round: true, roundNo: true, matchNo: true, status: true, side1Id: true, side2Id: true, winnerSide: true },
+      });
+      if (!matches.some((match) => match.round === 'F' && match.status === MatchStatus.COMPLETED && match.winnerSide)) {
+        throw new BadRequestException('决赛尚未打完，暂不能排定最终名次');
+      }
+      const { rows } = knockoutPlacements(matches);
+      const assigned = new Map<string, number>();
+      const put = (entrantId: string | null, rank: number) => {
+        if (entrantId && rank <= requested && !assigned.has(entrantId)) assigned.set(entrantId, rank);
+      };
+      // 取第 5 名及以后时，5-8 名次赛必须先打完，否则只能给出并列第 5，不能冒充第 6、7、8。
+      const lowerPlayoffs = matches.filter((match) => match.roundNo === 90 || match.roundNo === 91);
+      if (requested > 4 && lowerPlayoffs.some((match) => match.status !== MatchStatus.COMPLETED && match.status !== MatchStatus.CANCELLED)) {
+        throw new BadRequestException('第 5 名及以后尚未决出，请先打完 5-8 名次赛再排定');
+      }
+      // 1) 5-8 名次赛结果（轮次 91 的 5-6 名 / 7-8 名决赛）优先，避免被淘汰赛的并列第 5 覆盖。
+      for (const match of matches) {
+        if (match.roundNo !== 91 || match.status !== MatchStatus.COMPLETED || !match.winnerSide) continue;
+        const base = match.matchNo === 2 ? 7 : 5;
+        const winner = match.winnerSide === 1 ? match.side1Id : match.side2Id;
+        const loser = match.winnerSide === 1 ? match.side2Id : match.side1Id;
+        put(winner, base);
+        put(loser, base + 1);
+      }
+      // 2) 已确定的名次：决赛 1-2、季军赛 3-4、各轮出局的并列名次。
+      //    已有 5-8 名次赛时，八强负者的 5-8 名由名次赛决定，不能再按「并列第 5」写。
+      const hasLowerPlayoffs = lowerPlayoffs.length > 0;
+      for (const row of rows) {
+        if (row.status !== '已确定') continue;
+        if (hasLowerPlayoffs && row.rank === 5) continue;
+        put(row.entrantId, row.rank);
+      }
+      // 3) 决赛打完时，两名半决赛负者已并列第三（季军赛未打也成立）。
+      for (const row of rows) if (row.rank <= 3) put(row.entrantId, row.rank);
+      // 4) 取到第 5 名及以后时，这些名次必须先由名次赛决出，不能把「待定」写成正式名次。
+      const pendingRanks = [...new Set(rows
+        .filter((row) => row.status === '待定' && row.rank > 3 && row.rank <= requested)
+        .filter((row) => !row.entrantId || !assigned.has(row.entrantId))
+        .map((row) => row.rank))].sort((a, b) => a - b);
+      if (pendingRanks.length) {
+        throw new BadRequestException(`第 ${pendingRanks.join('、')} 名尚未决出，请先打完对应的名次赛再排定`);
+      }
+      ranks = [...assigned.entries()].map(([entrantId, rank]) => ({ entrantId, rank }));
+    }
+
+    if (!ranks.length) throw new BadRequestException('还没有可排定的名次');
+    const scope = await this.entrantScope(eventId);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.event.update({ where: { id: eventId }, data: { rankingLimit: requested } });
+      await tx.registration.updateMany({
+        where: { eventId: scope, status: RegistrationStatus.APPROVED },
+        data: { finalRank: null },
+      });
+      for (const row of ranks) {
+        await tx.registration.updateMany({ where: { id: row.entrantId, eventId: scope }, data: { finalRank: row.rank } });
+      }
+    });
+
+    const names = await this.prisma.registration.findMany({
+      where: { id: { in: ranks.map((row) => row.entrantId) } },
+      select: { id: true, name: true, player1: { select: { name: true } }, player2: { select: { name: true } } },
+    });
+    const nameById = new Map(names.map((row) => [
+      row.id,
+      row.name ?? [row.player1?.name, row.player2?.name].filter(Boolean).join(' / '),
+    ]));
+    return {
+      limit: requested,
+      rows: ranks
+        .sort((a, b) => a.rank - b.rank)
+        .map((row) => ({ rank: row.rank, entrantId: row.entrantId, name: nameById.get(row.entrantId) ?? row.entrantId })),
     };
   }
   // ─────────────────────────────────────────────────────────────

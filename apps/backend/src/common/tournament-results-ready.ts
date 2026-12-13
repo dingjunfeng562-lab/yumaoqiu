@@ -13,6 +13,9 @@ type EventResults = {
     rankings: Array<{ rank: number; entrantId: string | null }>;
   } | null;
 };
+
+/** 决赛分出胜负即可公布名次的赛制；季军赛、5-8 名次赛未打完不再阻挡公布。 */
+const KNOCKOUT_FORMATS = new Set(['SINGLE_ELIMINATION', 'GROUP_PLUS_KNOCKOUT', 'GROUP_PLUS_KNOCKOUT_STD']);
 type TeamResults = {
   format?: string | null;
   teams: Array<{ id: string }>;
@@ -24,19 +27,29 @@ const hasWinner = (match: MatchResult) => match.status === 'COMPLETED'
   && Boolean(match.winnerSide === 1 ? match.side1Id : match.winnerSide === 2 ? match.side2Id : null);
 
 export function eventResultsReady(event: EventResults): boolean {
-  if (!event.matches.length || !event.matches.every(terminal) || !event.matches.some(hasWinner)) return false;
+  if (!event.matches.length) return false;
   if (event.matches.some((match) => match.status === 'COMPLETED' && (match.side1Id || match.side2Id) && !hasWinner(match))) return false;
   if (event.secondStage) {
-    return event.secondStage.matches.length > 0 && event.secondStage.matches.every(terminal)
-      && event.secondStage.rankings.some((ranking) => ranking.rank === 1 && ranking.entrantId);
+    // 冠亚军一经产生即可公布；未打的季军赛、5-8 名次赛不再锁住整个名次表。
+    return event.secondStage.rankings.some((ranking) => ranking.rank === 1 && ranking.entrantId);
   }
   if (event.format === 'SINGLE_ELIMINATION_PLUS_GROUP_RANKING') return false;
-  if (event.format === 'ROUND_ROBIN') return true;
+  if (event.format === 'ROUND_ROBIN') {
+    return event.matches.every(terminal) && event.matches.some(hasWinner);
+  }
   if (event.format === 'GROUP_PLUS_PLAYOFF') {
     return event.matches.some((match) => match.round === 'P1' && hasWinner(match));
   }
+  // 小组赛的「F 组」也叫 F，决赛必须看淘汰赛轮次（roundNo ≥ 1），不能把小组赛当决赛。
+  const finalDone = event.matches.some(
+    (match) => match.round === 'F' && match.roundNo >= 1 && hasWinner(match),
+  );
+  if (KNOCKOUT_FORMATS.has(event.format)) {
+    // 单淘汰/小组+淘汰：决赛打完就有冠军、亚军和并列季军，先公布，季军赛打完再细分 3、4 名。
+    return finalDone;
+  }
   // Group stages alone do not establish final knockout results.
-  return event.matches.some((match) => match.round === 'F' && hasWinner(match));
+  return event.matches.every(terminal) && finalDone;
 }
 
 export function tournamentResultsReady(tournament: {
@@ -61,6 +74,8 @@ export function teamResultsReady(competition: TeamResults): boolean {
     return competition.teamMatches.length > 0
       && competition.teamMatches.every(match => match.status === 'COMPLETED' && Boolean(match.winnerTeamId));
   }
-  return competition.teamMatches.length > 0 && competition.teamMatches.every(terminal)
-    && competition.teamMatches.some((match) => match.round === 'F' && match.status === 'COMPLETED' && Boolean(match.winnerTeamId));
+  // 淘汰赛：决赛分出胜负即公布冠亚军；季军赛未打完不阻挡，打完后再细分 3、4 名。
+  const final = competition.teamMatches.find((match) => match.round === 'F');
+  return competition.teamMatches.length > 0
+    && Boolean(final && final.status === 'COMPLETED' && final.winnerTeamId);
 }

@@ -83,7 +83,7 @@ export type RosterColumnMap = {
   seq: number | null;
   name: number;
   gender: number;
-  contact: number;
+  contact: number | null;
   unit: number;
   project: number;
   studentId: number | null;
@@ -266,10 +266,10 @@ export function mapHeaderRow(row: RosterCell[]): Partial<RosterColumnMap> {
 }
 
 function hasBaseColumns(columns: Partial<RosterColumnMap>) {
+  // 简化名单只有「单位、姓名、性别、项目」；联系方式可选（旧模板照旧带联系方式）。
   return (
     columns.name != null &&
     columns.gender != null &&
-    columns.contact != null &&
     columns.unit != null &&
     columns.project != null
   );
@@ -328,7 +328,7 @@ export function detectTemplate(
         seq: found.seq ?? null,
         name: found.name!,
         gender: found.gender!,
-        contact: found.contact!,
+        contact: found.contact ?? null,
         unit: found.unit!,
         project: found.project!,
         studentId: found.studentId ?? null,
@@ -405,7 +405,7 @@ export function parseRosterSheet(input: {
       columns: null,
       entries: [],
       skipped: 0,
-      messages: ['没有找到表头：需要包含「姓名、性别、联系方式、单位、项目」五列的标题行，请使用官方模板。'],
+      messages: ['没有找到表头：需要包含「单位、姓名、性别、项目」四列（联系方式可选）的标题行，请使用官方模板。'],
     };
   }
   if (detected.error) {
@@ -434,7 +434,7 @@ export function parseRosterSheet(input: {
     const row = grid[r] ?? [];
     const name = read(row, columns.name);
     const genderText = read(row, columns.gender);
-    const contact = normalizeContact(read(row, columns.contact));
+    const contact = columns.contact === null ? '' : normalizeContact(read(row, columns.contact));
     const unit = read(row, columns.unit);
     const project = read(row, columns.project);
     const seq = read(row, columns.seq);
@@ -462,7 +462,7 @@ export function parseRosterSheet(input: {
     const errors: string[] = [];
     const warnings: string[] = [];
     if (!name) errors.push('姓名不能为空');
-    if (!contact) errors.push('联系方式不能为空');
+    if (columns.contact !== null && !contact) errors.push('联系方式不能为空');
     if (!unit) errors.push('单位不能为空');
     if (!person.gender) errors.push('性别需填写男或女');
     if (!project) errors.push('项目不能为空');
@@ -479,26 +479,28 @@ export function parseRosterSheet(input: {
     if (project && !eventType) {
       errors.push(`无法识别项目「${project}」，只能填写男子单打、女子单打、男子双打、女子双打、混合双打`);
     }
-    const event = eventType
-      ? events.find((item) => item.type === eventType && (item.entrantType ?? 'SCHOOL') === kind) ?? null
-      : null;
+    const candidates = eventType ? events.filter((item) => item.type === eventType) : [];
+    // 有联系方式列的旧模板按学生/第三方区分；简化名单按项目类型匹配（同类型有多个组别时要求用旧模板）。
+    const event = candidates.find((item) => (item.entrantType ?? 'SCHOOL') === kind)
+      ?? (columns.contact === null && candidates.length === 1 ? candidates[0] : null);
     if (eventType && !event) {
       errors.push(
         `当前赛事未配置${ENTRANT_LABELS[kind]}「${eventTypeLabel(eventType) ?? project}」项目`,
       );
     }
 
+    const simple = columns.contact === null;
     const groupRules = event?.groupFields ? importFieldRules(event.groupFields, event.ageRule, kind === 'SCHOOL') : null;
-    if (groupRules) {
+    if (groupRules && !simple) {
       anyGrouped = true;
       // 服务端对有组别的项目按组别检查学号/学院/年级专业（第三方模板也一样）。
       checkStudentFields(warnings, person, columns, groupRules.fields, '本组');
       if (person.studentId && groupRules.fields.studentId === 'hidden') ignored.studentId.push(r + 1);
       if (person.gender && groupRules.fields.gender === 'hidden') ignored.gender.push(r + 1);
-    } else if (kind === 'SCHOOL') {
+    } else if (kind === 'SCHOOL' && !simple) {
       checkStudentFields(warnings, person, columns, fieldRules.SCHOOL, '本赛事');
     }
-    if (event) {
+    if (event && !simple) {
       const rules: ImportFieldRules = groupRules ?? importFieldRules(null, null, kind === 'SCHOOL');
       const who = event.isDouble ? `${name || `第 ${r + 1} 行`}：` : '';
       if (rules.fields.identityNumber === 'hidden') {
@@ -519,11 +521,26 @@ export function parseRosterSheet(input: {
     }
 
     const mergeKey = mergeKeyAt(input.merges, r, columns.unit);
-    if (event?.isDouble && !mergeKey) {
+    if (event?.isDouble && !mergeKey && columns.contact !== null) {
       errors.push('双打需把两名队员的「单位」单元格合并后再导入');
     }
 
     raws.push({ index: r, row: r + 1, person, project, eventType, event, errors, warnings, mergeKey });
+  }
+
+  // 简化名单：双打连续两行、单位和项目相同即为一对（不需要合并单元格）。
+  if (columns.contact === null) {
+    for (let i = 0; i < raws.length; i += 1) {
+      const raw = raws[i];
+      if (!raw.event?.isDouble || raw.mergeKey) continue;
+      const next = raws[i + 1];
+      if (!next?.event?.isDouble || next.mergeKey) continue;
+      if (next.event.id !== raw.event.id || next.person.unit !== raw.person.unit) continue;
+      const key = `pair:${raw.index}`;
+      raw.mergeKey = key;
+      next.mergeKey = key;
+      i += 1;
+    }
   }
 
   const doubleGroups = new Map<string, RawRow[]>();
@@ -546,7 +563,7 @@ export function parseRosterSheet(input: {
     entries.push({
       key: `${sheet}-${kind}-${raw.row}`,
       sheet,
-      entrantType: kind,
+      entrantType: raw.event?.entrantType ?? kind,
       kind: 'SINGLE',
       eventId: raw.event?.id ?? null,
       eventLabel: raw.event?.label ?? eventTypeLabel(raw.eventType),
@@ -569,6 +586,8 @@ export function parseRosterSheet(input: {
       errors.push(`这一组有 ${people.length} 人，双打每对只能 2 人`);
     } else if (group.some((raw) => raw.mergeKey)) {
       errors.push('合并的「单位」范围内只找到 1 名队员，双打每对需要 2 人');
+    } else if (people.length === 1) {
+      errors.push('双打需要两人：连续两行填写，单位和项目相同');
     }
     if (group[0]?.event) {
       const genderError = genderErrorFor(group[0].event.type, people);
@@ -580,7 +599,7 @@ export function parseRosterSheet(input: {
     entries.push({
       key: `${sheet}-${kind}-${group.map((raw) => raw.row).join('-')}`,
       sheet,
-      entrantType: kind,
+      entrantType: group[0]?.event?.entrantType ?? kind,
       kind: 'DOUBLE',
       eventId: group[0]?.event?.id ?? null,
       eventLabel: group[0]?.event?.label ?? eventTypeLabel(group[0]?.eventType ?? null),

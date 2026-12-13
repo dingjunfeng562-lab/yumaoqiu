@@ -1806,6 +1806,19 @@ export class SchedulingService {
         .filter((item): item is T => Boolean(item));
     }
     if (match.roundNo <= 1) return [];
+    // 5-8 名排位赛（轮次 90/91）在签表预建时还没有第 89 轮，
+    // 直接按 roundNo-1 找依赖会得到空列表，从而被排到当天最前面。
+    // 它们的真正上游是常规淘汰赛的最后一轮（四分之一决赛）。
+    if (match.roundNo >= 90) {
+      const normalRounds = [...matchMap.values()]
+        .filter((item) => item.eventId === match.eventId && item.roundNo >= 1 && item.roundNo < 90)
+        .map((item) => item.roundNo);
+      if (!normalRounds.length) return [];
+      const lastRound = Math.max(...normalRounds);
+      return [...matchMap.values()].filter(
+        (item) => item.eventId === match.eventId && item.roundNo === lastRound,
+      );
+    }
     if (match.round === 'BRONZE') {
       return [
         matchMap.get(this.matchKey(match.eventId, match.roundNo - 1, 1)),

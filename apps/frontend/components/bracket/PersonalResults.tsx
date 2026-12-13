@@ -27,17 +27,22 @@ function placementsWithTies(bracket: KnockoutBracketData): Map<string, number> {
   const result = new Map<string, number>();
   const byes = new Set(bracket.participants.filter((p) => p.isBye).map((p) => p.id));
   const all = bracket.matches ?? [];
-  // 只取主淘汰赛轮次（roundNo 1-89）；roundNo 90+ 是下半区/名次赛，单独算。
-  const knockout = all.filter((m) => Number(m.roundNo ?? 0) >= 1 && Number(m.roundNo ?? 0) < 90);
+  const labelOf = (m: BracketMatch) => String(m.roundLabel ?? '');
+  // 主淘汰轮次：单淘汰是 1-89；第二阶段（A-H 排位）是 100+。90/91 是 5-8 名，单独算。
+  const knockout = all.filter((m) => {
+    const n = Number(m.roundNo ?? 0);
+    return n >= 1 && (n < 90 || n >= 100);
+  });
   if (!knockout.length) return result;
 
-  const maxRound = Math.max(...knockout.map((m) => Number(m.roundNo)));
+  const isBronze = (m: BracketMatch) => /BRONZE|季军|三四名/i.test(labelOf(m));
+  const isFifth = (m: BracketMatch) => /五六名|5-6/.test(labelOf(m));
+  const isSeventh = (m: BracketMatch) => /七八名|7-8/.test(labelOf(m));
+
+  const maxRound = Math.max(...knockout.filter((m) => !isBronze(m)).map((m) => Number(m.roundNo)));
   const ofRound = (round: number) =>
     knockout.filter((m) => Number(m.roundNo) === round).sort((a, b) => Number(a.matchNo) - Number(b.matchNo));
 
-  // 决赛
-  const isBronze = (m: BracketMatch) => String(m.roundLabel ?? '').toUpperCase().includes('BRONZE')
-    || String(m.roundLabel ?? '').includes('季军');
   const finals = ofRound(maxRound).filter((m) => !isBronze(m));
   const final = finals[finals.length - 1];
   if (!final?.winnerId) return result;
@@ -45,7 +50,6 @@ function placementsWithTies(bracket: KnockoutBracketData): Map<string, number> {
   const runnerUp = loserOf(final, byes);
   if (runnerUp) result.set(runnerUp, 2);
 
-  // 季军赛决定 3/4；没有季军赛时半决赛负者并列 3（由下面的并列规则给出）
   const bronze = knockout.find((m) => isBronze(m));
   if (bronze?.winnerId) {
     result.set(bronze.winnerId, 3);
@@ -53,9 +57,27 @@ function placementsWithTies(bracket: KnockoutBracketData): Map<string, number> {
     if (bronzeLoser) result.set(bronzeLoser, 4);
   }
 
+  // 5-8 名：有五六名 / 七八名决赛就按结果落位（第二阶段与单淘汰的排位赛都适用）。
+  const fifth = knockout.find((m) => isFifth(m));
+  const seventh = knockout.find((m) => isSeventh(m));
+  let placedLower = false;
+  if (fifth?.winnerId) {
+    result.set(fifth.winnerId, 5);
+    const l = loserOf(fifth, byes);
+    if (l) result.set(l, 6);
+    placedLower = true;
+  }
+  if (seventh?.winnerId) {
+    result.set(seventh.winnerId, 7);
+    const l = loserOf(seventh, byes);
+    if (l) result.set(l, 8);
+    placedLower = true;
+  }
+
   for (let round = maxRound - 1; round >= 1; round -= 1) {
     const place = 2 ** (maxRound - round) + 1;
     if (place > MAX_ROWS) break;
+    if (placedLower && place >= 5) continue;
     for (const match of ofRound(round)) {
       const loser = loserOf(match, byes);
       if (loser && !result.has(loser)) result.set(loser, place);

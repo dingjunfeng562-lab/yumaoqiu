@@ -5,10 +5,11 @@ import { DrawAlgorithmService } from './draw-algorithm.service';
 import { DrawLogService } from './draw-log.service';
 import { DrawsController } from './draws.controller';
 import { DrawsService } from './draws.service';
+import { StandardSecondStageAutoService } from './standard-second-stage-auto.service';
 
 @Module({
   imports: [PrismaModule, SecondStageProgressModule],
   controllers: [DrawsController],
-  providers: [DrawsService, DrawAlgorithmService, DrawLogService],
+  providers: [DrawsService, DrawAlgorithmService, DrawLogService, StandardSecondStageAutoService],
 })
 export class DrawsModule {}

@@ -389,6 +389,8 @@ export class CompetitionsService {
         return {
           groupId: group.id,
           groupName: group.name,
+          // 报名页按每个组别限制“最多可勾选几个项目”；不下发会被前端默认值（2）顶掉。
+          maxRegistrationEvents: found.allowCrossEventRegistration ? found.maxRegistrationEvents : 1,
           fieldTemplate: group.fieldTemplate === 'SCHOOL' ? 'SCHOOL' : 'GENERAL',
           groupFields: groupFields(group.fieldRules),
           ageRule: rule,
@@ -501,6 +503,9 @@ export class CompetitionsService {
       throw new BadRequestException('默认社会组已取消，请扫描组别报名码重新进入报名');
     }
     const entrantType = group ? (group.fieldTemplate === 'SCHOOL' ? EntrantType.SCHOOL : EntrantType.SOCIAL) : this.normalizeEntrantType(dto.entrantType);
+    // 赛事开启「允许跨项目报名」后，同一人可以在同一赛事的不同组别之间兼报：
+    // 报名仍归在原组别下（收费、名额、名次按项目各自口径），只追加其他组别的项目。
+    const allowCrossGroup = Boolean(competition.allowCrossEventRegistration);
     if (group) {
       // 一个赛事一个报名码；已发出的旧组别码、学生组码仍然有效。
       const submittedCode = normalizeRegistrationCode(dto.registrationCode);
@@ -575,7 +580,7 @@ export class CompetitionsService {
 
     // 待审核（PENDING）时也允许追加项目：选手一次没报满，审核前补报另一个项目是常态，
     // 新项目并入同一条报名、一起进审核，避免「等审核通过才能兼项」把学生挡在门外。
-    if (existing && (existing.entrantType !== entrantType || (group && existing.groupId && existing.groupId !== group.id))) {
+    if (existing && (existing.entrantType !== entrantType || (group && existing.groupId && existing.groupId !== group.id && !allowCrossGroup))) {
       // 同一人只能走一个报名通道：先说他上次在哪个组报的，再告诉他怎么兼项，
       // 不要只说「不能重复报名学生组」——两个组都叫学生组时这句话等于没说。
       const existingGroupName = existing.groupId
@@ -622,7 +627,12 @@ export class CompetitionsService {
     if (events.length !== eventIds.length) {
       throw new BadRequestException('存在无效的报名项目');
     }
-    if (events.some((event) => group ? event.groupId !== group.id : event.entrantType !== entrantType || (event.groupId && event.groupId !== legacyGroupId(competition.id, entrantType)))) {
+    if (events.some((event) => {
+      if (!group) return event.entrantType !== entrantType || (event.groupId && event.groupId !== legacyGroupId(competition.id, entrantType));
+      if (event.groupId === group.id) return false;
+      // 跨组别兼报时接受其他组别的项目，但学生/社会身份仍不能混。
+      return !allowCrossGroup || event.entrantType !== entrantType;
+    })) {
       throw new BadRequestException('报名项目与报名组别不一致');
     }
 
@@ -684,7 +694,8 @@ export class CompetitionsService {
       ? RegistrationStatus.PENDING
       : RegistrationStatus.APPROVED;
     const baseData = {
-      groupId: group?.id ?? null,
+      // 跨组别追加时保留第一次报名的组别，避免老项目的组别口径被改掉。
+      groupId: existing?.groupId ?? group?.id ?? null,
       personKey,
       identityData: own.identity ?? Prisma.DbNull,
       eligibility: { status: qualificationStatus, ruleVersion: group?.ruleVersion ?? 1 },
@@ -707,7 +718,7 @@ export class CompetitionsService {
       await tx.$queryRaw`SELECT id FROM Tournament WHERE id = ${competition.id} FOR UPDATE`;
       const concurrent = await tx.competitionRegistration.findFirst({ where: { competitionId: competition.id, personKey, ...(existing ? { id: { not: existing.id } } : {}) } });
       if (concurrent) throw new ConflictException('该选手已提交报名，请勿重复提交');
-      await this.ensureIdentityNotCrossGroup(tx, competition.id, group?.id ?? null, [own.identity, ...[...partners.values()].map(p => p.identity)].filter(Boolean).map(p => p!.fingerprint), existing?.id, submittedEventIds);
+      await this.ensureIdentityNotCrossGroup(tx, competition.id, group?.id ?? null, [own.identity, ...[...partners.values()].map(p => p.identity)].filter(Boolean).map(p => p!.fingerprint), existing?.id, submittedEventIds, [], allowCrossGroup);
       // 名额：新报名人占 1 个组别人数，这次新报的项目各占 1 个项目名额；已通过的选手追加项目（兼项）
       // 不再占组别人数，只看新项目的名额。和上面的赛事锁在同一个事务里，同时抢最后一个名额只会进一个。
       const appending = Boolean(existing) && (existing!.status === RegistrationStatus.APPROVED || existing!.status === RegistrationStatus.PENDING);
@@ -846,22 +857,22 @@ export class CompetitionsService {
    * 游客没有账号，靠「同一赛事 + 姓名 + 联系方式」认出同一个人。只对上学号不算，
    * 免得凭别人的学号就能往别人的报名里加项目。联系方式按缴费查询的规则去掉空格、横线再比。
    */
-  private async ensureIdentityNotCrossGroup(tx: Prisma.TransactionClient, tournamentId: string, groupId: string | null, fingerprints: string[], excludeId?: string, eventIds: string[] = [], excludeRegistrationIds: string[] = []) {
+  private async ensureIdentityNotCrossGroup(tx: Prisma.TransactionClient, tournamentId: string, groupId: string | null, fingerprints: string[], excludeId?: string, eventIds: string[] = [], excludeRegistrationIds: string[] = [], allowCrossGroup = false) {
     for (const fingerprint of new Set(fingerprints)) {
       const applications = await tx.competitionRegistration.findMany({ where: { competitionId: tournamentId,
         status: { notIn: ['REMOVED', 'REJECTED'] }, ...(excludeId ? { id: { not: excludeId } } : {}),
         OR: [{ identityData: { path: '$.fingerprint', equals: fingerprint } }, { eventItems: { some: { partnerIdentityData: { path: '$.fingerprint', equals: fingerprint } } } }],
       }, select: { groupId: true, eventItems: { select: { eventId: true } } } });
       if (applications.some(row => row.eventItems.some(item => eventIds.includes(item.eventId)))) throw new ConflictException('该证件对应选手已报名相同项目');
-      if (applications.some(row => row.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别报名');
+      if (!allowCrossGroup && applications.some(row => row.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别报名');
       const entries = await tx.registration.findMany({ where: { event: { tournamentId }, status: 'APPROVED',
         ...(excludeRegistrationIds.length ? { id: { notIn: excludeRegistrationIds } } : {}),
         OR: [{ identityData: { path: '$.fingerprint', equals: fingerprint } }, { partnerIdentityData: { path: '$.fingerprint', equals: fingerprint } }],
       }, include: { event: true } });
       if (entries.some(row => row.competitionRegistrationId !== excludeId && eventIds.includes(row.eventId))) throw new ConflictException('该证件对应选手已报名相同项目');
-      if (entries.some(row => row.competitionRegistrationId !== excludeId && row.event.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别参赛');
+      if (!allowCrossGroup && entries.some(row => row.competitionRegistrationId !== excludeId && row.event.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别参赛');
       const teams = await tx.teamMember.findMany({ where: { identityData: { path: '$.fingerprint', equals: fingerprint }, team: { teamCompetition: { tournamentId } } }, include: { team: { include: { teamCompetition: true } } } });
-      if (teams.some(row => row.team.teamCompetition.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别团体赛报名');
+      if (!allowCrossGroup && teams.some(row => row.team.teamCompetition.groupId !== groupId)) throw new ConflictException('该证件对应选手已在其他组别团体赛报名');
     }
   }
 
@@ -2815,7 +2826,8 @@ export class CompetitionsService {
       await tx.$queryRaw`SELECT id FROM Tournament WHERE id = ${competition.id} FOR UPDATE`;
       const results: CompetitionRegistrationWithRelations[] = [];
       for (const player of players) {
-        const personKey = createHash('sha256').update(`${player.name}\0${normalizeContact(player.contact)}`).digest('hex');
+        // 没有手机号时用「姓名 + 单位」认人，避免同名不同单位的人被并成一条报名。
+        const personKey = createHash('sha256').update(`${player.name}\0${normalizeContact(player.contact) || player.school}`).digest('hex');
         const previous = await tx.competitionRegistration.findFirst({ where: { competitionId: competition.id, status: { notIn: ['REMOVED', 'REJECTED'] }, OR: [{ personKey }, { name: player.name, contact: player.contact }] }, include: { eventItems: true } });
         if (previous && previous.groupId !== group.id) throw new ConflictException(`第${player.row}行：选手已在其他组别报名`);
         if (previous?.eventItems.some(item => item.eventId === event.id)) throw new ConflictException(`第${player.row}行：该项目已报名`);
@@ -2874,7 +2886,10 @@ export class CompetitionsService {
     const name = this.requiredBatchField(item.name, row, '姓名');
     const gender = own.gender;
     const school = this.requiredBatchField(item.school, row, entrantType === EntrantType.SOCIAL ? '单位' : '学校');
-    const contact = this.batchContactField(item.contact, row, '联系方式');
+    // 简化版名单没有联系方式：后台批量导入按空字符串入库；其他入口仍必填。
+    const contact = item.contact?.trim() || !lenient
+      ? this.batchContactField(item.contact, row, '联系方式')
+      : '';
     const isSchool = entrantType === EntrantType.SCHOOL;
     const studentId = isSchool || group ? this.batchGroupField(item.studentId, rules, 'studentId', '学号', row, lenient) : undefined;
     const college = isSchool || group ? this.batchGroupField(item.college, rules, 'college', '学院', row, lenient) : undefined;
@@ -2915,7 +2930,9 @@ export class CompetitionsService {
       lenient ? row : undefined,
     );
     const partnerGender = partner.gender;
-    const partnerContact = this.batchContactField(item.partnerContact, row, isSchool ? '搭档联系方式' : '队友联系方式');
+    const partnerContact = item.partnerContact?.trim() || !lenient
+      ? this.batchContactField(item.partnerContact, row, isSchool ? '搭档联系方式' : '队友联系方式')
+      : '';
     const partnerSchool = item.partnerSchool?.trim() || school;
     let partnerStudentId: string | undefined;
     let partnerCollege: string | undefined;
@@ -2999,12 +3016,13 @@ export class CompetitionsService {
   // 第三方人员没有学号，同一项目内按「姓名 + 联系方式」判重。
   private socialPeople(player: NormalizedAdminBatchPlayer) {
     if (!player.social) return [];
+    // 没有联系方式的名单不做手机号维度的查重（简化版导入），避免同名选手被误判重复。
     return [
       { name: player.name, contact: player.contact },
       ...(player.partnerName && player.partnerContact
         ? [{ name: player.partnerName, contact: player.partnerContact }]
         : []),
-    ];
+    ].filter((person) => person.contact.trim().length > 0);
   }
 
   private ensureBatchSocialContacts(players: NormalizedAdminBatchPlayer[]) {

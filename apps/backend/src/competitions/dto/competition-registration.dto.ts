@@ -175,9 +175,10 @@ export class AdminBatchCompetitionPlayerDto {
   @IsString()
   className?: string;
 
+  // 简化版名单（单位/姓名/性别/项目）可以不带联系方式；后台批量导入放行。
+  @IsOptional()
   @IsString()
-  @MinLength(1)
-  contact: string;
+  contact?: string;
 
   @IsOptional()
   @IsString()

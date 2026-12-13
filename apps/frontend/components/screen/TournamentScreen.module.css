@@ -73,7 +73,7 @@
 .side + .side { border-top: 1px solid #ffffff10; }
 /* 双打：两个姓名 + 0.5 字符间隔必须放得进卡片高度，所以姓名字号单独收一档。 */
 .side[data-players='2'] { --name-size: calc(clamp(19px, 1.55vw, 34px) * var(--card-font-scale, 1)); }
-.affiliation { grid-column: 2; font-size: calc(clamp(13px, 1.05vw, 23px) * 1.2 * var(--card-font-scale, 1)); line-height: 1.2; color: #a3bdd5; overflow: hidden; white-space: nowrap; }
+.affiliation { grid-column: 2; font-size: calc(clamp(14px, 1.12vw, 25px) * 1.2 * var(--card-font-scale, 1)); line-height: 1.2; color: #dce9f7; font-weight: 600; overflow: hidden; white-space: nowrap; }
 .scrollingAffiliation { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
 .affiliationTrack { display: inline-flex; width: max-content; animation: affiliationScroll var(--scroll-duration) linear infinite; }
 .affiliationTrack > span { flex: none; padding-right: 2em; }
