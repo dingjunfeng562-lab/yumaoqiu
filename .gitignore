@@ -53,3 +53,6 @@ outputs/camera-android/*.apk
 *.bak
 *.bak-*
 infra/docker/.env.bak*
+
+# 本地 worktree（AI 助手开发分支）
+.codex-work/
