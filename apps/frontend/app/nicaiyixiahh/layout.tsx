@@ -52,6 +52,7 @@ import {
   ToolOutlined,
   WarningFilled,
   BarChartOutlined,
+  ControlOutlined,
 } from '@ant-design/icons';
 import { apiFetch } from '@/lib/api';
 import { canAccessAdminPage, firstAdminPage } from '@/lib/admin-permissions';
@@ -64,6 +65,7 @@ const SIDER_MIN_WIDTH = 76;
 const SIDER_MAX_WIDTH = 340;
 const SIDER_COLLAPSE_WIDTH = 120;
 const SIDER_SNAP_COLLAPSED = 150;
+const standalonePages = new Set(['/nicaiyixiahh/court-schedule', '/nicaiyixiahh/court-director']);
 
 type NavItem = {
   key: string;
@@ -96,6 +98,7 @@ const baseMenuItems: NavItem[] = [
   { key: '/nicaiyixiahh/draws', section: 'execution', icon: <BranchesOutlined />, label: '抽签编排' },
   { key: '/nicaiyixiahh/scheduling', section: 'execution', icon: <CalendarOutlined />, label: '场地自动排程' },
   { key: '/nicaiyixiahh/court-schedule', section: 'execution', icon: <ScheduleOutlined />, label: '场地排程表' },
+  { key: '/nicaiyixiahh/court-director', section: 'execution', icon: <ControlOutlined />, label: '3D 导演台' },
   { key: '/nicaiyixiahh/scoring', section: 'execution', icon: <FieldTimeOutlined />, label: '裁判分配' },
   { key: '/nicaiyixiahh/match-management', section: 'execution', icon: <ScheduleOutlined />, label: '裁判员对局管理' },
   { key: '/nicaiyixiahh/exports', section: 'execution', icon: <DownloadOutlined />, label: '秩序册/数据导出' },
@@ -294,7 +297,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
               />
             ) : null}
           </span>
-        ) : item.key === '/nicaiyixiahh/court-schedule' ? <a href={item.key} target="_blank" rel="noopener noreferrer">{item.label}</a> : item.label,
+        ) : standalonePages.has(item.key) ? <a href={item.key} target="_blank" rel="noopener noreferrer">{item.label}</a> : item.label,
       })),
     }];
   });
@@ -452,7 +455,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       onClick={({ key, domEvent }) => {
         const targetPath = String(key);
         setMobileDrawerOpen(false);
-        if (targetPath === '/nicaiyixiahh/court-schedule') {
+        if (standalonePages.has(targetPath)) {
           if (!(domEvent.target instanceof Element && domEvent.target.closest('a'))) window.open(targetPath, '_blank', 'noopener,noreferrer');
           return;
         }
@@ -469,7 +472,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     />
   );
 
-  if (pathname === '/nicaiyixiahh/court-schedule') {
+  if (standalonePages.has(pathname)) {
     if (!access.ready || !canAccessAdminPage(role, pathname, access.permissions)) return null;
     return <>{maintenanceOn && <MaintenanceBanner role={role} onManage={() => router.push('/nicaiyixiahh/maintenance')} />}{children}</>;
   }

@@ -1,7 +1,7 @@
 'use client';
 
 import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import Image from 'next/image';
+import { TournamentScreenTitle } from './TournamentScreenTitle';
 import { io } from 'socket.io-client';
 import { useSession } from 'next-auth/react';
 import { SettingOutlined } from '@ant-design/icons';
@@ -152,8 +152,6 @@ export function TournamentScreen({ tournamentId }: { tournamentId: string }) {
   const [fullscreenError, setFullscreenError] = useState('');
   const viewportRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLElement>(null);
-  const titleViewportRef = useRef<HTMLDivElement>(null);
-  const titleRef = useRef<HTMLHeadingElement>(null);
   const settingsRevision = useRef(0);
   const [localSettings, setLocalSettings] = useState(() => readLocalScreenSettings(tournamentId));
   const [draftSettings, setDraftSettings] = useState<ScreenSettings | null>(null);
@@ -174,23 +172,6 @@ export function TournamentScreen({ tournamentId }: { tournamentId: string }) {
   const cardFontScale = screenCardFontScale(displaySettings);
   // Effective zoom applied to the complete board, surfaced in the settings panel.
   const [fitPercent, setFitPercent] = useState<number | null>(null);
-
-  useEffect(() => {
-    const viewport = titleViewportRef.current;
-    const title = titleRef.current;
-    if (!viewport || !title) return;
-    let frame = 0;
-    const fit = () => {
-      const scale = Math.min(1, viewport.clientWidth / Math.max(1, title.scrollWidth), viewport.clientHeight / Math.max(1, title.offsetHeight));
-      title.style.transform = `scale(${scale})`;
-    };
-    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(fit); };
-    const observer = new ResizeObserver(schedule);
-    observer.observe(viewport);
-    observer.observe(title);
-    schedule();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); };
-  }, []);
 
   function closeSettings() { setSettingsOpen(false); setSettingsRevealed(false); setDraftSettings(null); }
   function saveLocally(settings: ScreenSettings) {
@@ -337,20 +318,10 @@ export function TournamentScreen({ tournamentId }: { tournamentId: string }) {
   return (
     <main className={styles.screen} data-settings-open={settingsOpen} data-crowded={count > 6} style={{ '--boundary-padding': `${displaySettings?.boundaryPadding ?? 0}px`, '--font-boost': SCREEN_FONT_BOOST } as CSSProperties}>
       <header className={styles.header}>
-        <div className={styles.titleRow}>
-          <Image
-            src="/tournament-screen-logo-v3.png"
-            width={1536}
-            height={1024}
-            sizes="clamp(116px, min(21vw, 21dvh), 264px)"
-            loading="eager"
-            alt="羽动云赛比赛系统"
-            className={styles.logo}
-          />
-          <div ref={titleViewportRef} className={styles.titleViewport}>
-            <h1 ref={titleRef} style={data && displaySettings ? { fontSize: displaySettings.titleFontSize } : undefined}>{data?.tournament.name ?? (error ? '赛事大屏暂不可用' : '正在加载赛事…')}</h1>
-          </div>
-        </div>
+        <TournamentScreenTitle
+          name={data?.tournament.name ?? (error ? '赛事大屏暂不可用' : '正在加载赛事…')}
+          fontSize={data ? displaySettings?.titleFontSize : undefined}
+        />
         <div className={styles.toolbar}>
           <span className={error ? styles.warning : styles.sync} role="status">
             {error || (data ? connected ? '● 实时同步' : '● 定时同步' : '连接中…')}

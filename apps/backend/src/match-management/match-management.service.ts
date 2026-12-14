@@ -183,6 +183,7 @@ export class MatchManagementService {
         name: true,
         edition: true,
         subtitle: true,
+        screenSettings: true,
         status: true,
         location: true,
         startDate: true,

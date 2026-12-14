@@ -388,6 +388,16 @@ export default function MatchManagementPage() {
       .then((data) => {
         if (cancelled) return;
         setTournaments(data);
+        // 从导演台跳到对应赛事的管理抽屉，只接受当前账号能管理的赛事。
+        const params = new URLSearchParams(window.location.search);
+        const requested = params.get('tournamentId');
+        if (requested && data.some((item) => item.id === requested)) {
+          setMode('tournament');
+          setSelectedTournamentId(requested);
+          setEditingId(params.get('matchId'));
+          window.history.replaceState(null, '', window.location.pathname);
+          return;
+        }
         setSelectedTournamentId((current) => current ?? pickInitialTournament(data, readStorage(STORAGE_TOURNAMENT), Date.now()));
       })
       .catch((error) => message.error(errorText(error, '加载赛事失败')))

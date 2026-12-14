@@ -8,6 +8,7 @@ export function hasFeature(role: string | undefined, permissions: string[] | und
 }
 export function canAccessAdminPage(role: string | undefined, pathname: string, permissions?: string[]) {
   if (role === 'ROOT') return true;
+  if (pathname === '/nicaiyixiahh/court-director') return role === 'ADMIN' && hasFeature(role, permissions, 'MATCH_MANAGEMENT');
   if (pathname === '/nicaiyixiahh/court-schedule') pathname = '/nicaiyixiahh/scheduling';
   if (pathname === '/nicaiyixiahh/scheduling' && role !== 'ADMIN') return false;
   // 直播管理仅超级管理员可见，没有可分配的功能权限键。
